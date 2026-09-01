@@ -6,6 +6,35 @@ cmake_minimum_required(VERSION 3.0)
 # Keep the version below in sync with the one in db.h
 project(TimberSaw VERSION 1.22.0 LANGUAGES C CXX)
 
+# Option to enable ASan
+option(ENABLE_ASAN "Enable AddressSanitizer" OFF)
+
+if(ENABLE_ASAN)
+  message(STATUS "Enabling AddressSanitizer (ASan)")
+
+  # Compiler flags for ASan
+  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fsanitize=address")
+  set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fsanitize=address")
+
+  # Linker flags
+  set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -fsanitize=address")
+  set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -fsanitize=address")
+
+  # Critical: keep frame pointer for stack traces
+  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-omit-frame-pointer")
+  set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fno-omit-frame-pointer")
+
+  # Always include debug info, even in Release
+  if(NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
+      set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -g")
+      set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -g")
+  endif()
+
+  # Optional: disable inline for better stack traces (slower, but clearer)
+  # set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-optimize-sibling-calls")
+endif()
+
+
 # C cmpstandard can be overridden when this is used as a sub-project.
 if(NOT CMAKE_C_STANDARD)
   # This project can use C11, but will gracefully decay down to C89.
@@ -477,7 +506,7 @@ if(TimberSaw_BUILD_BENCHMARKS)
 
         "${bench_file}"
     )
-    target_link_libraries("${bench_target_name}" TimberSaw gmock gtest)
+    target_link_libraries("${bench_target_name}" TimberSaw gmock gtest -lprofiler)
     target_compile_definitions("${bench_target_name}"
       PRIVATE
         ${TimberSaw_PLATFORM_NAME}=1
@@ -492,6 +521,7 @@ if(TimberSaw_BUILD_BENCHMARKS)
 
   if(NOT BUILD_SHARED_LIBS)
     TimberSaw_benchmark("benchmarks/db_bench.cc")
+    TimberSaw_benchmark("benchmarks/ycsbc.cc")
   endif(NOT BUILD_SHARED_LIBS)
 
   check_library_exists(sqlite3 sqlite3_open "" HAVE_SQLITE3)

@@ -19,6 +19,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <ctime>
 #include <fstream>
 #include <set>
 #include <string>
@@ -40,6 +41,7 @@
 #include "util/coding.h"
 #include "util/logging.h"
 #include "util/mutexlock.h"
+#include "util/crc32c.h"
 
 namespace TimberSaw {
 
@@ -72,6 +74,48 @@ struct DBImpl::Writer {
   bool done;
   port::CondVar cv;
 };
+
+namespace {
+
+std::string FormatTimestampMicros(uint64_t micros) {
+  const time_t seconds = static_cast<time_t>(micros / 1000000);
+  const int millis = static_cast<int>((micros % 1000000) / 1000);
+  tm local_tm;
+  localtime_r(&seconds, &local_tm);
+
+  char buffer[64];
+  std::snprintf(buffer, sizeof(buffer), "%04d-%02d-%02d %02d:%02d:%02d.%03d",
+                local_tm.tm_year + 1900, local_tm.tm_mon + 1,
+                local_tm.tm_mday, local_tm.tm_hour, local_tm.tm_min,
+                local_tm.tm_sec, millis);
+  return std::string(buffer);
+}
+
+void PrintTimedEvent(const char* tag, uint64_t start_micros,
+                     uint64_t end_micros) {
+  const std::string start_text = FormatTimestampMicros(start_micros);
+  const std::string end_text = FormatTimestampMicros(end_micros);
+  std::printf("[%s] START: %s, END: %s\n", tag, start_text.c_str(),
+              end_text.c_str());
+  std::fflush(stdout);
+}
+
+void PrintCompactionTimedEvent(const char* tag, uint64_t start_micros,
+                               uint64_t end_micros, int level,
+                               int first_level_inputs,
+                               int second_level_inputs) {
+  const std::string start_text = FormatTimestampMicros(start_micros);
+  const std::string end_text = FormatTimestampMicros(end_micros);
+  std::printf(
+      "[%s] START: %s, END: %s, Level: %d, Input files: [%d, %d], Total "
+      "time: %llu us\n",
+      tag, start_text.c_str(), end_text.c_str(), level, first_level_inputs,
+      second_level_inputs,
+      static_cast<unsigned long long>(end_micros - start_micros));
+  std::fflush(stdout);
+}
+
+}  // namespace
 
 
 
@@ -350,34 +394,37 @@ DBImpl::DBImpl(const Options& raw_options, const std::string& dbname,
 }
 
 DBImpl::~DBImpl() {
-  // Wait for background work to finish.
-//  undefine_mutex.Lock();
   printf("DBImpl deallocated\n");
   printf("Cache entried used is %f\n", table_cache_->CheckUtilizaitonOfCache());
-  WaitforAllbgtasks(false);
-  //TODO: recycle all the
-//  env_->rdma_mg->Print_Remote_CPU_RPC(0);
-// No need to exit the background threads.
-//  env_->JoinAllThreads(true);
-//  Unpin_bg_pool_.JoinThreads(true);
-  shutting_down_.store(true);
-  // wait for communicaiton thread to finish
-  for(int i = 0; i < main_comm_threads.size(); i++){
-    main_comm_threads[i].join();
-  }
-//delete local_sv_;
-//  if (shard_id == 0){
-//    // in sharding mode, the first shard clear those shared variables.
-//    delete mtx_imme;
-//    delete imm_gen;
-//    delete imme_data;
-//    delete byte_len;
-//    delete cv_imme;
-//  }
 
-//  while (background_compaction_scheduled_) {
-//    env_->SleepForMicroseconds(10);
-//  }
+  // -------------------------------------------------------------------
+  // 🌟 第一步：立刻挂出“停业”牌子！绝对禁止后台启动任何新任务！
+  // -------------------------------------------------------------------
+  shutting_down_.store(true, std::memory_order_release);
+
+  // -------------------------------------------------------------------
+  // 🌟 第二步：如果有锁或者条件变量，最好在这里 notify_all 一下，
+  // 唤醒那些可能正在 Sleep 或者 Wait 的后台线程，让它们看到 shutting_down_ == true 并退出。
+  // (比如 bg_cv_.notify_all(); 如果你的代码里有的话)
+  // -------------------------------------------------------------------
+
+  // -------------------------------------------------------------------
+  // 🌟 第三步：等待所有已有的后台任务主动结束。
+  // -------------------------------------------------------------------
+  // WaitforAllbgtasks(false);
+  // std::cout << "All bg tasks finished\n" << std::endl;
+  // 等待通信线程结束
+  // for(int i = 0; i < main_comm_threads.size(); i++){
+  //   main_comm_threads[i].join();
+  // }
+
+  // -------------------------------------------------------------------
+  // 🌟 第四步：解封绝对底线防线！（把这段注释打开！）
+  // 确保哪怕 ThreadPool 还在，属于当前 DB 的 compaction 任务也已经彻底归零。
+  // -------------------------------------------------------------------
+  // while (background_compaction_scheduled_ > 0) { // 加上 > 0 防止隐式类型问题
+  //   env_->SleepForMicroseconds(10);
+  // }
 #ifdef PROCESSANALYSIS
   if (RDMA_Manager::ReadCount.load() != 0)
     printf("RDMA read operatoion average time duration: %zu, ReadNuM is%zu, "
@@ -541,7 +588,7 @@ void DBImpl::MaybeIgnoreError(Status* s) const {
 }
 
 void DBImpl::RemoveObsoleteFiles() {
-  undefine_mutex.AssertHeld();
+  // undefine_mutex.AssertHeld(); // 如果你的锁机制还在用这个，就保留
 
   if (!bg_error_.ok()) {
     // After a background error, we don't know whether a new version may
@@ -549,15 +596,28 @@ void DBImpl::RemoveObsoleteFiles() {
     return;
   }
 
-  // Make a set of all of the live files
-//  std::set<uint64_t> live = pending_outputs_;
-//  versions_->AddLiveFiles(&live);
+  // 🌟 1. 收集生死簿：生成当前所有【绝对存活】的文件号集合
+  std::set<uint64_t> live;
+  // for (auto out : pending_outputs_) {
+  //     live.insert(out); // 正在生成的输出文件绝对不能删
+  // }
+  versions_->AddLiveFiles(&live);
 
+  // 🌟 2. 存算分离专属 GC：清洗纯内存和远端虚拟表
+  // 将生死簿交给 TableCache，让它把不在簿子上的 Virtual Table 彻底超度！
+  if (table_cache_ != nullptr) {
+      table_cache_->PurgeObsoleteFiles(live);
+  }
+
+  // ---------------------------------------------------------
+  // 3. 原生逻辑：清理本地残留的物理日志、Manifest 和锁文件
+  // ---------------------------------------------------------
   std::vector<std::string> filenames;
   env_->GetChildren(dbname_, &filenames);  // Ignoring errors on purpose
   uint64_t number;
   FileType type;
   std::vector<std::string> files_to_delete;
+  
   for (std::string& filename : filenames) {
     if (ParseFileName(filename, &number, &type)) {
       bool keep = true;
@@ -568,17 +628,15 @@ void DBImpl::RemoveObsoleteFiles() {
           break;
         case kDescriptorFile:
           // Keep my manifest file, and any newer incarnations'
-          // (in case there is a race that allows other incarnations)
           keep = (number >= versions_->ManifestFileNumber());
           break;
-//        case kTableFile:
-//          keep = (live.find(number) != live.end());
-//          break;
-//        case kTempFile:
-//          // Any temp files that are currently being written to must
-//          // be recorded in pending_outputs_, which is inserted into "live"
-//          keep = (live.find(number) != live.end());
-//          break;
+        case kTableFile:
+          // 如果本地有退化落盘的 SSTable，也顺手用生死簿判定
+          keep = (live.find(number) != live.end());
+          break;
+        case kTempFile:
+          keep = (live.find(number) != live.end());
+          break;
         case kCurrentFile:
         case kDBLockFile:
         case kInfoLogFile:
@@ -588,23 +646,17 @@ void DBImpl::RemoveObsoleteFiles() {
 
       if (!keep) {
         files_to_delete.push_back(std::move(filename));
-        if (type == kTableFile) {
-          table_cache_->Evict(number, 0);
-        }
-        Log(options_.info_log, "Delete type=%d #%lld\n", static_cast<int>(type),
+        // 这里只是打印，不用调用 table_cache_->Evict，上面第二步已经做过了
+        Log(options_.info_log, "Delete local type=%d #%lld\n", static_cast<int>(type),
             static_cast<unsigned long long>(number));
       }
     }
   }
 
-  // While deleting all files unblock other threads. All files being deleted
-  // have unique names which will not collide with newly created files and
-  // are therefore safe to delete while allowing other threads to proceed.
-//  undefine_mutex.Unlock();
+  // 执行本地物理删除
   for (const std::string& filename : files_to_delete) {
     env_->RemoveFile(dbname_ + "/" + filename);
   }
-//  undefine_mutex.Lock();
 }
 
 Status DBImpl::Recover(VersionEdit* edit, bool* save_manifest) {
@@ -869,6 +921,9 @@ Status DBImpl::WriteLevel0Table(FlushJob* job, VersionEdit* edit) {
 //      level = base->PickLevelForMemTableOutput(min_user_key, max_user_key);
 //    }
     meta->level = 0;
+    for (auto& mem : job->mem_vec) {
+        mem->MarkMemoryDelegated();
+    }
     //No need to add file here, we will add to the version edit in Try install flush
     // result
 //    edit->AddFile(0, meta);
@@ -1053,16 +1108,17 @@ void DBImpl::CompactMemTable() {
 //  imm->SetFlushState(MemTable::FLUSH_PROCESSING);
 //  base->Ref();
 #ifdef PROCESSANALYSIS
-  auto start = std::chrono::high_resolution_clock::now();
+//  auto start = std::chrono::high_resolution_clock::now();
 #endif
+//  const uint64_t flush_start_micros = env_->NowMicros();
   Status s = WriteLevel0Table(&f_job, &edit);
 #ifdef PROCESSANALYSIS
-  auto stop = std::chrono::high_resolution_clock::now();
-  auto duration = std::chrono::duration_cast<std::chrono::microseconds>(stop - start);
-  Total_time_elapse.fetch_add(duration.count());
-  flush_times.fetch_add(1);
+//  auto stop = std::chrono::high_resolution_clock::now();
+//  auto duration = std::chrono::duration_cast<std::chrono::microseconds>(stop - start);
+//  Total_time_elapse.fetch_add(duration.count());
+//  flush_times.fetch_add(1);
 //#ifndef NDEBUG
-      printf("memtable flushing time elapse (%ld) us, immutable num is %lu\n", duration.count(), f_job.mem_vec.size());
+//      printf("memtable flushing time elapse (%ld) us, immutable num is %lu\n", duration.count(), f_job.mem_vec.size());
 //#endif
 #endif
   //  base->Unref();
@@ -1093,6 +1149,8 @@ void DBImpl::CompactMemTable() {
   if (s.ok() && shutting_down_.load(std::memory_order_acquire)) {
     s = Status::IOError("Deleting DB during memtable compaction");
   }
+//  const uint64_t flush_end_micros = env_->NowMicros();
+//  PrintTimedEvent("Flush", flush_start_micros, flush_end_micros);
 }
 void DBImpl::ForceCompactMemTable() {
   //  undefine_mutex.AssertHeld();
@@ -1123,16 +1181,17 @@ void DBImpl::ForceCompactMemTable() {
 //  imm->SetFlushState(MemTable::FLUSH_PROCESSING);
 //  base->Ref();
 #ifdef PROCESSANALYSIS
-  auto start = std::chrono::high_resolution_clock::now();
+//  auto start = std::chrono::high_resolution_clock::now();
 #endif
+//  const uint64_t flush_start_micros = env_->NowMicros();
   Status s = WriteLevel0Table(&f_job, &edit);
 #ifdef PROCESSANALYSIS
-  auto stop = std::chrono::high_resolution_clock::now();
-  auto duration = std::chrono::duration_cast<std::chrono::microseconds>(stop - start);
-  Total_time_elapse.fetch_add(duration.count());
-  flush_times.fetch_add(1);
+//  auto stop = std::chrono::high_resolution_clock::now();
+//  auto duration = std::chrono::duration_cast<std::chrono::microseconds>(stop - start);
+//  Total_time_elapse.fetch_add(duration.count());
+//  flush_times.fetch_add(1);
   //#ifndef NDEBUG
-  printf("memtable flushing time elapse (%ld) us, immutable num is %lu\n", duration.count(), f_job.mem_vec.size());
+//  printf("memtable flushing time elapse (%ld) us, immutable num is %lu\n", duration.count(), f_job.mem_vec.size());
 //#endif
 #endif
   //  base->Unref();
@@ -1143,6 +1202,8 @@ void DBImpl::ForceCompactMemTable() {
   if (s.ok() && shutting_down_.load(std::memory_order_acquire)) {
     s = Status::IOError("Deleting DB during memtable compaction");
   }
+//  const uint64_t flush_end_micros = env_->NowMicros();
+//  PrintTimedEvent("Flush", flush_start_micros, flush_end_micros);
 }
 //NOte: deprecated function
 void DBImpl::CompactRange(const Slice* begin, const Slice* end) {
@@ -1226,39 +1287,102 @@ void DBImpl::RecordBackgroundError(const Status& s) {
 }
 
 void DBImpl::MaybeScheduleFlushOrCompaction() {
-//  undefine_mutex.AssertHeld();
-// In my implementation the Maybeschedule Compaction will only be triggered once
-// by the thread which CAS the memtable successfully.
- if (shutting_down_.load(std::memory_order_acquire)) {
+  // undefine_mutex.AssertHeld();
+  // In my implementation the Maybeschedule Compaction will only be triggered once
+  // by the thread which CAS the memtable successfully.
+  if (shutting_down_.load(std::memory_order_acquire)) {
     // DB is being deleted; no more background compactions
     return;
   } else if (!bg_error_.ok()) {
     // Already got an error; no more changes
     return;
   }
+  
   DEBUG("May be schedule a background task! \n");
+  
+  // ---------------------------------------------------------
+  // 1. 优先处理 Flush 任务 (绝对最高优先级)
+  // ---------------------------------------------------------
   if (imm_.IsFlushPending()) {
-//    background_compaction_scheduled_ = true;
     void* function_args = nullptr;
     BGThreadMetadata* thread_pool_args = new BGThreadMetadata{.db = this, .func_args = function_args};
     ThreadPoolType type = ThreadPoolType::FlushThreadPool;
-    if (env_->Queue_Length_Quiry(type)>256){
+    
+    if (env_->Queue_Length_Quiry(type) > 256) {
       //If there has already be enough compaction scheduled, then drop this one
       return;
     }
     env_->Schedule(BGWork_Flush, static_cast<void*>(thread_pool_args), type);
     DEBUG("Schedule a flushing !\n");
   }
+
+  // ---------------------------------------------------------
+  // 2. 🌟 优先处理 IndexMerge / 传统 Compaction 任务 (第二优先级)
+  // ---------------------------------------------------------
   if (versions_->NeedsCompaction()) {
-//    background_compaction_scheduled_ = true;
     void* function_args = nullptr;
     BGThreadMetadata* thread_pool_args1 = new BGThreadMetadata{.db = this, .func_args = function_args};
     BGThreadMetadata* thread_pool_args2 = new BGThreadMetadata{.db = this, .func_args = function_args};
+    
     env_->Schedule(BGWork_Compaction, static_cast<void*>(thread_pool_args1), ThreadPoolType::CompactionThreadPool);
     env_->Schedule(BGWork_Compaction, static_cast<void*>(thread_pool_args2), ThreadPoolType::CompactionThreadPool);
 
-
     DEBUG("Schedule a Compaction !\n");
+  }
+
+  // ---------------------------------------------------------
+  // 3. 🌟 调度 DataAlignment (第三优先级：空闲时的深度规整)
+  // ---------------------------------------------------------
+  bool alignment_scheduled = false;
+  {
+    // 🌟 核心修复 3：大管家自己局部上锁！保护 current 的遍历绝对安全！
+    // std::lock_guard<std::mutex> lck(superversion_memlist_mtx);
+    Version* current = versions_->current();
+
+    // 遍历所有启用了 Tiering 的层级
+    for (int level = 1; level <= options_.tiering_max_level; level++) {
+      // 🛑 护盾 1：如果这一层已经被物理锁定，跳过！
+      if (versions_->level_is_locked_[level].load(std::memory_order_acquire)) {
+          continue; 
+      }
+
+      // 🌟 护盾 2 (真正的优先级压制)：提取这层当前的 IndexMerge 得分
+      double level_compaction_score = 0.0;
+      for (int i = 0; i < config::kNumLevels - 1; i++) {
+          if (current->compaction_level_[i] == level) {
+              level_compaction_score = current->compaction_score_[i];
+              break;
+          }
+      }
+
+      // 🛑 如果这层已经亟待 IndexMerge（分数 >= 1.0），DataAlignment 必须主动避让！
+      // 保证 IndexMerge 能在后台顺畅拿到这层的控制权
+      if (level_compaction_score >= 1.0) {
+          continue; 
+      }
+
+      // 遍历这一层的所有 Run 家族
+      for (const auto& grp : current->tiering_runs_[level]) {
+          // ShouldTriggerGroupDataAlignment 内部自带 superversion_memlist_mtx 锁，线程安全！
+          if (ShouldTriggerGroupDataAlignment(level, grp.files)) { 
+              
+              // 🔒 宣告主权：将这层彻底锁死
+              versions_->level_is_locked_[level].store(true, std::memory_order_release); 
+              
+              // 打包参数，派发专门的后台对齐任务
+              AlignmentGroupTaskArgs* group_task = new AlignmentGroupTaskArgs{this, grp.files, level};
+              env_->Schedule(&DBImpl::BGBatchAlignmentWrapper, group_task);
+              
+              DEBUG("Schedule a DataAlignment for Level\n");
+              alignment_scheduled = true;
+              break; // 每次只触发一个 Run 的对齐，严格保护 RDMA 内存池！
+          }
+      }
+      
+      if (alignment_scheduled) {
+          break; 
+      }
+    }
   }
 }
 
@@ -1318,7 +1442,7 @@ void DBImpl::BackgroundFlush(void* p) {
 #ifndef NEARDATACOMPACTION   
 void DBImpl::BackgroundCompaction(void* p) {
   //  write_stall_mutex_.AssertNotHeld();
-
+  static_assert(false, "Should not be here");
   if (shutting_down_.load(std::memory_order_acquire)) {
     // No more background work when shutting down.
   } else if (!bg_error_.ok()) {
@@ -1384,20 +1508,22 @@ void DBImpl::BackgroundCompaction(void* p) {
 //      }
       CompactionState* compact = new CompactionState(c);
 
-      auto start = std::chrono::high_resolution_clock::now();
+//      auto start = std::chrono::high_resolution_clock::now();
       //      write_stall_mutex_.AssertNotHeld();
       // Only when there is enough input level files and output level files will the subcompaction triggered
 
       if (options_.usesubcompaction && c->num_input_files(0)>=4 && c->num_input_files(1)>1){
         status = DoCompactionWorkWithSubcompaction(compact);
+        // status = DoIndexMergeWithSubcompaction(compact);
       }else{
+        // status = DoIndexMerge(compact);
         status = DoCompactionWork(compact);
       }
 
-      auto stop = std::chrono::high_resolution_clock::now();
-      auto duration = std::chrono::duration_cast<std::chrono::microseconds>(stop - start);
-      printf("Table compaction time elapse (%ld) us, compaction level is %d, first level file number %d, the second level file number %d \n",
-             duration.count(), compact->compaction->level(), compact->compaction->num_input_files(0),compact->compaction->num_input_files(1) );
+//      auto stop = std::chrono::high_resolution_clock::now();
+//      auto duration = std::chrono::duration_cast<std::chrono::microseconds>(stop - start);
+//      printf("Table compaction time elapse (%ld) us, compaction level is %d, first level file number %d, the second level file number %d \n",
+//             duration.count(), compact->compaction->level(), compact->compaction->num_input_files(0),compact->compaction->num_input_files(1) );
       DEBUG("Non-trivalcompaction!\n");
       std::cout << "compaction task table number in the first level"<<compact->compaction->inputs_[0].size() << std::endl;
       if (!status.ok()) {
@@ -1878,45 +2004,77 @@ void DBImpl::BackgroundCompaction(void* p) {
 //          env_->rdma_mg->Print_Remote_CPU_RPC(0);
 //          compaction_start = true;
 //       }
-        auto start = std::chrono::high_resolution_clock::now();
+//        const uint64_t compaction_start_micros = env_->NowMicros();
+//        auto start = std::chrono::high_resolution_clock::now();
 
         // The neardata compaction branch
-        NearDataCompaction(c);
-        auto stop = std::chrono::high_resolution_clock::now();
-        auto duration = std::chrono::duration_cast<std::chrono::microseconds>(stop - start);
+        // std::cout<< "NearDataCompaction:Error! " << std::endl;
+        // NearDataCompaction(c);
+        CompactionState* compact = new CompactionState(c);
+        // 🌟 1. 计算参与本次 Compaction 的总文件数
+        int total_input_files = c->num_input_files(0) + c->num_input_files(1);
+        // printf("🔨 [EXECUTER] Received task for Level %d. Ready to work!\n", c->level());
+        // 🌟 2. Tiering + Leveling 通用判断逻辑
+        // 只要开启了多线程选项，并且真的有合并工作要做 (至少 2 个文件)，直接火力全开！
+        if (options_.usesubcompaction && total_input_files >= 2) {
+          status = DoIndexMergeWithSubcompaction(compact);
+        } else {
+          status = DoIndexMerge(compact);
+        }
+
+        // 🌟 修复 1：近数据合并分支忘了调用 Cleanup
+        if (!status.ok()) {
+          RecordBackgroundError(status);
+        }
+        CleanupCompaction(compact); 
+        // 🌟 修复 1 结束
+
+//        auto stop = std::chrono::high_resolution_clock::now();
+//        auto duration = std::chrono::duration_cast<std::chrono::microseconds>(stop - start);
+//        const uint64_t compaction_end_micros = env_->NowMicros();
+//        PrintTimedEvent("Compaction-NDP", compaction_start_micros,
+//                        compaction_end_micros);
 #ifdef CHECK_COMPACTION_TIME
-        if (c->level() == 0){
+        // if (c->level() == 0){
 
 //        if (c->small_compaction){
-          uint64_t total_size = 0;
-          uint64_t total_size_in_MB = 0;
-          total_size = c->Total_data_size();
-          total_size_in_MB = total_size/1024/1024;
-          printf("[Remote Memory]level %d compaction first level file number %d, "
-              "second level file number %d time elapse %ld, CPU_util_snap %f, available core snap %f"
-              "Total data size in MB is !%lu\n",
-                 c->level(), c->num_input_files(0), c->num_input_files(1), duration.count(),
-              c->Remote_CPU_util_At_Moment, c->dynamic_remote_available_core, total_size_in_MB);
-        }
+//          uint64_t total_size = 0;
+//          uint64_t total_size_in_MB = 0;
+//          total_size = c->Total_data_size();
+//          total_size_in_MB = total_size/1024/1024;
+//          printf("[Local Memory]level %d compaction first level file number %d, "
+//              "second level file number %d time elapse %ld, CPU_util_snap %f, available core snap %f"
+//              "Total data size in MB is !%lu\n",
+//                 c->level(), c->num_input_files(0), c->num_input_files(1), duration.count(),
+//              c->Remote_CPU_util_At_Moment, c->dynamic_remote_available_core, total_size_in_MB);
+        // }
 #endif
 
 //        }
 //        MaybeScheduleFlushOrCompaction();
 //        return;
       } else {
-        auto start = std::chrono::high_resolution_clock::now();
+//        const int compaction_level = c->level();
+//        const int first_level_inputs = c->num_input_files(0);
+//        const int second_level_inputs = c->num_input_files(1);
+//        const uint64_t compaction_start_micros = env_->NowMicros();
+//        auto start = std::chrono::high_resolution_clock::now();
 
         // Normal compaction branch
         CompactionState* compact = new CompactionState(c);
+        // 🌟 1. 计算参与本次 Compaction 的总文件数
+        int total_input_files = c->num_input_files(0) + c->num_input_files(1);
 
-//        write_stall_mutex_.AssertNotHeld();
-        // Only when there is enough input level files and output level files will the subcompaction triggered
-        if (options_.usesubcompaction && c->num_input_files(0)>=4 && c->num_input_files(1)>1){
+        // 🌟 2. Tiering + Leveling 通用判断逻辑
+        // 只要开启了多线程选项，并且真的有合并工作要做 (至少 2 个文件)，直接火力全开！
+        if (options_.usesubcompaction && total_input_files >= 2) {
 //        if (options_.usesubcompaction && c->num_input_files(1)>1){
 
-          status = DoCompactionWorkWithSubcompaction(compact);
+          // status = DoCompactionWorkWithSubcompaction(compact);
+          status = DoIndexMergeWithSubcompaction(compact);
         } else {
-          status = DoCompactionWork(compact);
+          // status = DoCompactionWork(compact);
+          status = DoIndexMerge(compact);
         }
 
         // printf("Table compaction time elapse (%ld) us, compaction level is %d, first level file number %d, the second level file number %d \n",
@@ -1927,23 +2085,27 @@ void DBImpl::BackgroundCompaction(void* p) {
           RecordBackgroundError(status);
         }
         CleanupCompaction(compact);
-//      RemoveObsoleteFiles();
-        auto stop = std::chrono::high_resolution_clock::now();
-        auto duration = std::chrono::duration_cast<std::chrono::microseconds>(stop - start);
+        RemoveObsoleteFiles();
+//        const uint64_t compaction_end_micros = env_->NowMicros();
+//        PrintCompactionTimedEvent("Compaction", compaction_start_micros,
+//                                  compaction_end_micros, compaction_level,
+//                                  first_level_inputs, second_level_inputs);
+//        auto stop = std::chrono::high_resolution_clock::now();
+//        auto duration = std::chrono::duration_cast<std::chrono::microseconds>(stop - start);
 //        if (c->level() == 0) {
 #ifdef CHECK_COMPACTION_TIME
 
         if (c->small_compaction) {
-          uint64_t total_size = 0;
-          uint64_t total_size_in_MB = 0;
-          total_size = c->Total_data_size();
-          total_size_in_MB = total_size/1024/1024;
-          printf(
-              "[Compute] level %d compaction first level file number %d, "
-              "second level file number %d time elapse %ld, CPU_util_snap %f, "
-              "available core snap %f, Total data size in MB is %lu\n",
-              c->level(), c->num_input_files(0), c->num_input_files(1),
-              duration.count(), c->Local_CPU_util_At_Moment, c->dynamic_local_available_core, total_size_in_MB);
+//          uint64_t total_size = 0;
+//          uint64_t total_size_in_MB = 0;
+//          total_size = c->Total_data_size();
+//          total_size_in_MB = total_size/1024/1024;
+//          printf(
+//              "[Compute] level %d compaction first level file number %d, "
+//              "second level file number %d time elapse %ld, CPU_util_snap %f, "
+//              "available core snap %f, Total data size in MB is %lu\n",
+//              c->level(), c->num_input_files(0), c->num_input_files(1),
+//              duration.count(), c->Local_CPU_util_At_Moment, c->dynamic_local_available_core, total_size_in_MB);
         }
 #endif
 //        if (c->num_input_files(0) == 1 && c->num_input_files(1) == 1) {
@@ -1954,6 +2116,9 @@ void DBImpl::BackgroundCompaction(void* p) {
       }
 
     }
+    // 1. 释放该层的全局锁
+    // printf("🔨 [EXECUTER] Received task for Level %d. Finished!\n", c->level());
+    versions_->level_is_locked_[c->level()].store(false, std::memory_order_release); // 2. 释放该层的局部锁
     delete c;
 
     if (status.ok()) {
@@ -2024,8 +2189,8 @@ Status DBImpl::OpenCompactionOutputFile(SubcompactionState* compact) {
       compact->builder = new TableBuilder_ComputeSide(
           options_, Compact, shard_target_node_id);
     }else{
-      compact->builder = new TableBuilder_BACS(options_, Compact, shard_target_node_id);
-
+      compact->builder = new TableBuilder_BACS(options_, Compact, shard_target_node_id, false);
+      compact->builder->SetFileNum(file_number);
     }
 
   }
@@ -2058,9 +2223,108 @@ Status DBImpl::OpenCompactionOutputFile(CompactionState* compact) {
           options_, Compact, shard_target_node_id);
     }else{
 //      printf("Create byte_addressable based SSTables\n");
-      compact->builder = new TableBuilder_BACS(options_, Compact, shard_target_node_id);
-
+      compact->builder = new TableBuilder_BACS(options_, Compact, shard_target_node_id, false);
+      compact->builder->SetFileNum(file_number);
     }
+  }
+  return s;
+}
+
+Status DBImpl::FinishIndexMergeFile(SubcompactionState* compact,
+                                    Iterator* input) {
+  assert(compact != nullptr);
+  assert(compact->builder != nullptr);
+
+  const uint64_t output_number = compact->current_output()->number;
+  assert(output_number != 0);
+
+  const uint64_t current_entries = compact->builder->NumEntries();
+  Status s = input->status();
+
+  if (!s.ok()) {
+    printf("iterator Error!!!!!!!!!!!, Error: %s\n", s.ToString().c_str());
+    compact->builder->Abandon();
+  } else if (current_entries == 0) {
+    // 🌟 拦截 0 条数据的空壳表，防止产生幽灵虚表！
+    // 多线程切分边界时，极易产生全被 drop 的空区间
+    compact->builder->Abandon();
+    delete compact->builder;
+    compact->builder = nullptr;
+    compact->outputs.pop_back(); 
+    std::cout << "⚠️ Sub-Table " << output_number << " is EMPTY, Abandoned!" << std::endl;
+    return Status::OK(); 
+  }
+
+  // 🌟 【绝对核心】：不要调用 compact->builder->Finish()！
+  // 虚拟表不需要走刷盘流程，直接提取纯净数据即可！
+  const uint64_t current_bytes = compact->builder->FileSize();
+  compact->current_output()->file_size = current_bytes;
+
+  // 提取数据并闭合 Block
+  compact->current_output()->index_block = compact->builder->IndexBlock();
+  compact->current_output()->filter = compact->builder->FilterBlock();
+  
+  compact->total_bytes += current_bytes;
+  compact->builder->AbandonBlocks();
+  // printf("🔍[SubIndexMerge] Table %lu: size = %lu\n", 
+        // output_number, compact->current_output()->index_block->size());
+  // 直接销毁 Builder，干净利落
+  delete compact->builder;
+  compact->builder = nullptr;
+
+  if (s.ok() && current_entries > 0) {
+    Log(options_.info_log, "Generated Virtual table (Sub) #%llu@%d: %lld keys, %lld bytes",
+        (unsigned long long)output_number, compact->compaction->level(),
+        (unsigned long long)current_entries,
+        (unsigned long long)current_bytes);
+  }
+  
+  return s;
+}
+
+Status DBImpl::FinishIndexMergeFile(CompactionState* compact, Iterator* input) {
+  assert(compact != nullptr);
+  assert(compact->builder != nullptr);
+
+  const uint64_t output_number = compact->current_output()->number;
+  const uint64_t current_entries = compact->builder->NumEntries();
+  Status s = input->status();
+
+  if (!s.ok()) {
+    printf("iterator Error!!!!!!!!!!!, Error: %s\n", s.ToString().c_str());
+    compact->builder->Abandon();
+  } else if (current_entries == 0) {
+    // 🌟 拦截 0 条数据的空壳表，防止产生幽灵表！
+    compact->builder->Abandon();
+    delete compact->builder;
+    compact->builder = nullptr;
+    compact->outputs.pop_back(); 
+    std::cout << "⚠️ Table " << output_number << " is EMPTY, Abandoned!" << std::endl;
+    return Status::OK(); 
+  }
+
+  // 🌟 【绝对核心】：不要调用 compact->builder->Finish()！
+  // 虚拟表不需要走刷盘流程，直接提取纯净数据即可！
+  
+  const uint64_t current_bytes = compact->builder->FileSize();
+  compact->current_output()->file_size = current_bytes;
+  
+  // 这两行不仅提取了数据，还会触发上面写好的内部结算，完美闭环！
+  compact->current_output()->index_block = compact->builder->IndexBlock();
+  compact->current_output()->filter = compact->builder->FilterBlock();
+
+  compact->total_bytes += current_bytes;
+  compact->builder->AbandonBlocks();
+  printf("🔍[IndexMerge] Table %lu: size = %lu\n", 
+        output_number, compact->current_output()->index_block->size());
+  delete compact->builder; // 直接销毁，干净利落
+  compact->builder = nullptr;
+
+  if (s.ok() && current_entries > 0) {
+    Log(options_.info_log, "Generated Virtual table #%llu@%d: %lld keys, %lld bytes",
+        (unsigned long long)output_number, compact->compaction->level(),
+        (unsigned long long)current_entries,
+        (unsigned long long)current_bytes);
   }
   return s;
 }
@@ -2192,7 +2456,7 @@ Status DBImpl::FinishCompactionOutputFile(CompactionState* compact,
 
 Status DBImpl::InstallCompactionResults(CompactionState* compact,
                                         std::unique_lock<std::mutex>* lck_sv) {
-//  assert(false);
+  //  assert(false);
   Log(options_.info_log, "Compacted %d@%d + %d@%d files => %lld bytes",
       compact->compaction->num_input_files(0), compact->compaction->level(),
       compact->compaction->num_input_files(1), compact->compaction->level() + 1,
@@ -2212,13 +2476,57 @@ Status DBImpl::InstallCompactionResults(CompactionState* compact,
       meta->file_size = out.file_size;
       meta->smallest = out.smallest;
       meta->largest = out.largest;
+      meta->jump_count = out.jump_count;
       assert(*meta->largest.user_key().data() == 0);
+      meta->physical_size = 0;
+      // zqy
+      for (int which = 0; which < 2; which++) {
+        for (int i = 0; i < compact->compaction->num_input_files(which); i++) {
+          auto input_file = compact->compaction->input(which, i);
 
-      meta->remote_data_mrs = out.remote_data_mrs;
-      meta->remote_dataindex_mrs = out.remote_dataindex_mrs;
-      meta->remote_filter_mrs = out.remote_filter_mrs;
+          // 合并 Data Blocks
+          meta->remote_data_mrs.insert(
+              input_file->remote_data_mrs.begin(),
+              input_file->remote_data_mrs.end());
+        
+          // 合并 Index Blocks
+          meta->remote_dataindex_mrs.insert(
+              input_file->remote_dataindex_mrs.begin(),
+              input_file->remote_dataindex_mrs.end());
+
+          // 合并 Filter Blocks
+          meta->remote_filter_mrs.insert(
+              input_file->remote_filter_mrs.begin(),
+              input_file->remote_filter_mrs.end());
+
+          meta->physical_size += input_file->physical_size;
+
+          // 🌟 2. 线程安全的“遗产移交”声明！(替代之前的 clear)
+            // 盖上这个章，老文件在析构时就会放弃对这些物理内存的释放权
+          // input_file->memory_delegated.store(true, std::memory_order_release);
+          meta->parent_metas.push_back(input_file);
+        }
+      }
+      meta->is_virtual = true;
+      // meta->remote_data_mrs = out.remote_data_mrs;
+      // meta->remote_dataindex_mrs = out.remote_dataindex_mrs;
+      // meta->remote_filter_mrs = out.remote_filter_mrs;
+
       compact->compaction->edit()->AddFile(level + 1, meta);
       meta->table_type = compact->compaction->table_type;
+
+      // 根据meta和out的其他内容构造VirturlTable
+      auto table_rep = new Table::Rep(options_);
+      table_rep->_is_virtual = true;
+      table_rep->status = Status::OK(); 
+      table_rep->remote_table = std::move(meta);
+      table_rep->cache_id = (options_.block_cache ? options_.block_cache->NewId() : 0);
+      table_rep->filter = out.filter;
+      table_rep->index_block = out.index_block;
+      Table* virtual_table = Table::CreateVirtualTable(table_rep);
+      table_cache_->InsertVirtualTable(virtual_table);
+      std::cout << "Insert virtual file: " << meta->number 
+      << " to level" << level + 1 << std::endl;
       assert(!meta->UnderCompaction);
     }
   }else{
@@ -2230,23 +2538,62 @@ Status DBImpl::InstallCompactionResults(CompactionState* compact,
         // TODO make all the metadata written into out
         meta->number = out.number;
         meta->file_size = out.file_size;
+        meta->physical_size = 0;
         meta->level = level+1;
         meta->smallest = out.smallest;
         meta->largest = out.largest;
-        meta->remote_data_mrs = out.remote_data_mrs;
-        meta->remote_dataindex_mrs = out.remote_dataindex_mrs;
-        meta->remote_filter_mrs = out.remote_filter_mrs;
+        meta->jump_count = out.jump_count;
+
+        // zqy
+        for (int which = 0; which < 2; which++) {
+          for (int i = 0; i < compact->compaction->num_input_files(which); i++) {
+            auto input_file = compact->compaction->input(which, i);
+            // 合并 Data Blocks
+            meta->remote_data_mrs.insert(
+              input_file->remote_data_mrs.begin(),
+              input_file->remote_data_mrs.end());
+          
+            // 合并 Index Blocks
+            meta->remote_dataindex_mrs.insert(
+              input_file->remote_dataindex_mrs.begin(),
+              input_file->remote_dataindex_mrs.end());
+
+            // 合并 Filter Blocks
+            meta->remote_filter_mrs.insert(
+              input_file->remote_filter_mrs.begin(),
+              input_file->remote_filter_mrs.end());
+
+            meta->physical_size += input_file->physical_size;
+            // input_file->memory_delegated.store(true, std::memory_order_release);
+            meta->parent_metas.push_back(input_file);
+          }
+        }
+        meta->is_virtual = true;
+        // meta->remote_data_mrs = out.remote_data_mrs;
+        // meta->remote_dataindex_mrs = out.remote_dataindex_mrs;
+        // meta->remote_filter_mrs = out.remote_filter_mrs;
+
         meta->table_type = compact->compaction->table_type;
 
         compact->compaction->edit()->AddFile(level + 1, meta);
         assert(!meta->UnderCompaction);
+        // 根据meta和out的其他内容构造VirturlTable
+        auto table_rep = new Table::Rep(options_);
+        table_rep->_is_virtual = true;
+        table_rep->status = Status::OK(); 
+        table_rep->remote_table = std::move(meta);
+        table_rep->cache_id = (options_.block_cache ? options_.block_cache->NewId() : 0);
+        table_rep->filter = out.filter;
+        table_rep->index_block = out.index_block;
+        Table* virtual_table = Table::CreateVirtualTable(table_rep);
+        table_cache_->InsertVirtualTable(virtual_table);
       }
     }
   }
   assert(compact->compaction->edit()->GetNewFilesNum() > 0 );
   lck_sv->lock();
 
-//  std::unique_lock<std::mutex> lck_vs(versionset_mtx, std::defer_lock);
+  //  std::unique_lock<std::mutex> lck_vs(versionset_mtx, std::defer_lock);
 
   Status s = versions_->LogAndApply(compact->compaction->edit());
   compact->compaction->ReleaseInputs();
@@ -2466,6 +2813,9 @@ SuperVersion* DBImpl::GetThreadLocalSuperVersion() {
 
 
 void DBImpl::InstallSuperVersion() {
+  if (mem_ == nullptr) {
+    return; 
+  }
   SuperVersion* old_superversion = super_version;
   // need to be protected by a versionset mutex. or make the refs an atomic value.
   super_version = new SuperVersion(mem_, imm_.current(), versions_->current());
@@ -2484,6 +2834,345 @@ void DBImpl::InstallSuperVersion() {
     }
   }
 }
+
+Status DBImpl::DataAlignment(Table* virtual_table, uint8_t shard_target_node_id) {
+
+  std::shared_ptr<RDMA_Manager> rdma_mg = env_->rdma_mg;
+  Table::Rep* rep = virtual_table->rep;
+
+  static std::atomic<int> alignment_task_id_counter{0};
+  int current_task_id = alignment_task_id_counter++;
+  
+  auto remote_tbl_sp = rep->remote_table.lock();
+  if (!remote_tbl_sp) {
+    return Status::NotFound("Remote table metadata has been freed during compaction");
+  }
+  int target_level = remote_tbl_sp->level; 
+  // 🌟 核心继承：拿到老虚表的家族钢印！
+  uint64_t target_sub_level_id = remote_tbl_sp->sub_level_id; 
+
+  ReadOptions ro;
+  Iterator* iter = virtual_table->NewIndexIterator(ro);
+  iter->SeekToFirst();
+
+  if (!iter->Valid()) {
+    delete iter;
+    return Status::OK();
+  }
+
+  uint64_t current_sstable_size = 0;
+  uint64_t last_end_addr = 0;
+  std::vector<CopyRegion> current_regions;
+  
+  uint64_t current_file_num = versions_->NewFileNumber();
+  TableBuilder_BACS* current_builder = new TableBuilder_BACS(options_, Compact, shard_target_node_id);
+  current_builder->SetBypassRDMA(); // 🌟 开启纯内存模式！
+  
+  InternalKey current_smallest;
+  InternalKey current_largest;
+
+  // 宣告旧虚拟表的死亡
+  VersionEdit edit(0);
+  edit.RemoveFile(target_level, remote_tbl_sp->number, remote_tbl_sp->creator_node_id);
+
+  static std::mutex alignment_rpc_mtx; // 静态全局锁，保护流式发送的网络通道
+
+  while (iter->Valid()) {
+    // 🌟 修复 1：彻底斩杀 ToString() 幽灵指针！直接使用底层 Slice，极致零拷贝且绝对安全
+    Slice key = iter->key();
+    Slice val = iter->value(); 
+
+    if (current_builder->NumEntries() == 0) {
+      current_smallest.DecodeFrom(key);
+    }
+    current_largest.DecodeFrom(key);
+
+    BlockHandle old_handle;
+    Status s = old_handle.DecodeFrom(&val);
+    assert(s.ok());
+
+    ibv_mr remote_mr = {};
+    Find_Remote_MR(&remote_tbl_sp->remote_data_mrs, old_handle, &remote_mr);
+
+    uint64_t current_addr = reinterpret_cast<uint64_t>(remote_mr.addr);
+    uint32_t current_size = static_cast<uint32_t>(old_handle.size());
+
+    if (!current_regions.empty() && current_addr == last_end_addr) {
+      current_regions.back().size += current_size;
+    } else {
+      current_regions.push_back({current_addr, current_size});
+    }
+    last_end_addr = current_addr + current_size;
+
+    uint64_t combined_offset = (static_cast<uint64_t>(current_file_num) << 32) | current_sstable_size;
+    BlockHandle new_handle;
+    new_handle.set_offset(combined_offset); 
+    new_handle.set_size(current_size);
+    std::string new_val_encoded;
+    new_handle.EncodeTo(&new_val_encoded);
+
+    // 调用 AddIndex，底层已经补上了 r->filter_block->AddKey(ExtractUserKey(key));
+    current_builder->AddIndex(key, new_val_encoded);
+    current_sstable_size += current_size;
+
+    iter->Next();
+
+    // 🌟 加入了底层 Chunk 容量校验 (预防 MN 的 8MB 限制，这里假设安全水位为 7MB)
+    uint64_t safe_max_size = std::min(options_.max_file_size, (uint64_t)(7 * 1024 * 1024));
+
+    // 当攒够一个真表的大小（或遍历结束）时，立刻打包发送！
+    if (current_sstable_size >= safe_max_size || !iter->Valid()) {
+      
+      Block* index_block = current_builder->IndexBlock();
+      FullFilterBlockReader* filter_block = current_builder->FilterBlock();
+      current_builder->AbandonBlocks();
+      // printf("🔍[DataAlignment] Table %lu: size = %lu\n", 
+        // current_file_num, index_block->size());
+      // 这里的 size 都是绝对纯洁的（不包含 5 字节 Trailer）
+      size_t index_size = index_block ? index_block->size() : 0;
+      const char* index_ptr = index_block ? index_block->data() : nullptr;
+      size_t filter_size = filter_block ? filter_block->filter_content.size() : 0;
+      const char* filter_ptr = filter_block ? filter_block->filter_content.data() : nullptr;
+
+      // 🌟 定义 Lambda 函数：原地计算并追加真实的 5 字节 CRC Trailer
+      auto write_real_trailer = [](char* dest, const char* data, size_t size) {
+          dest[0] = kNoCompression; // 第 1 字节：压缩类型 (0)
+          uint32_t crc = crc32c::Value(data, size);
+          crc = crc32c::Extend(crc, dest, 1); 
+          EncodeFixed32(dest + 1, crc32c::Mask(crc)); // 写入后 4 字节的 CRC 校验码
+      };
+
+      // 🌟 发往网络的物理大小：有数据就加 5 字节 (kBlockTrailerSize)
+      uint32_t net_index_size = static_cast<uint32_t>(index_size > 0 ? index_size + 5 : 0);
+      uint32_t net_filter_size = static_cast<uint32_t>(filter_size > 0 ? filter_size + 5 : 0);
+
+      SplitTaskHeader header;
+      header.num_regions = current_regions.size();
+      header.index_block_size = net_index_size;   // 包含 Trailer
+      header.filter_block_size = net_filter_size; // 包含 Trailer
+      header.new_file_num = current_file_num;
+
+      // 计算总 Payload 大小
+      size_t payload_size = sizeof(SplitTaskHeader) + 
+                            (current_regions.size() * sizeof(CopyRegion)) + 
+                            net_index_size + net_filter_size + 1; // +1 是给魔法探针字节留的
+      
+      // ---------------------------------------------------------
+      // 🚀 进入网络交互区：加锁，申请原生内存，零拷贝发送！
+      // ---------------------------------------------------------
+      {
+          std::lock_guard<std::mutex> rpc_guard(alignment_rpc_mtx);
+          
+          ibv_mr send_mr = {};
+          ibv_mr mr_c = {};          
+          ibv_mr receive_mr = {};
+          
+          rdma_mg->Allocate_Local_RDMA_Slot(send_mr, Message);
+          rdma_mg->Allocate_Local_RDMA_Slot(mr_c, FlushBuffer); // 借用 8MB 大槽位
+          rdma_mg->Allocate_Local_RDMA_Slot(receive_mr, Message);
+
+          if (payload_size > mr_c.length) {
+              std::cerr << "FATAL: payload (" << payload_size << ") larger than FlushBuffer (" << mr_c.length << ")" << std::endl;
+              std::abort();
+          }
+          
+          // 🌟 究极零拷贝：直接在 RDMA 槽位上组装，顺手算上 CRC 外衣！
+          char* dest_ptr = (char*)mr_c.addr;
+          
+          memcpy(dest_ptr, &header, sizeof(SplitTaskHeader));
+          dest_ptr += sizeof(SplitTaskHeader);
+          
+          memcpy(dest_ptr, current_regions.data(), current_regions.size() * sizeof(CopyRegion));
+          dest_ptr += current_regions.size() * sizeof(CopyRegion);
+          
+          if (index_size > 0 && index_ptr != nullptr) {
+              memcpy(dest_ptr, index_ptr, index_size); // 1. 拷纯数据
+              write_real_trailer(dest_ptr + index_size, index_ptr, index_size); // 2. 算 CRC 加尾巴
+              dest_ptr += net_index_size; // 3. 跨过整体物理大小
+          }
+          
+          if (filter_size > 0 && filter_ptr != nullptr) {
+              memcpy(dest_ptr, filter_ptr, filter_size);
+              write_real_trailer(dest_ptr + filter_size, filter_ptr, filter_size);
+              dest_ptr += net_filter_size;
+          }
+          
+          *dest_ptr = (char)0xFF; // 写入魔法探针字节
+
+          // 发送指令配置
+          RDMA_Request* send_pointer = (RDMA_Request*)send_mr.addr;
+          send_pointer->command = data_alignment; 
+          send_pointer->content.sstCompact.buffer_size = payload_size;
+          send_pointer->buffer = receive_mr.addr;
+          send_pointer->rkey = receive_mr.rkey;
+          send_pointer->buffer_large = mr_c.addr;
+          send_pointer->rkey_large = mr_c.rkey;
+
+          uint32_t imm_num = imm_gen->fetch_add(1);
+          if (imm_num == 0) imm_num = imm_gen->fetch_add(1); 
+          send_pointer->imm_num = imm_num;
+
+          rdma_mg->post_send<RDMA_Request>(&send_mr, shard_target_node_id, std::string());
+          
+          ibv_wc wc[1] = {};
+          if (rdma_mg->poll_completion(wc, 1, std::string(), true, shard_target_node_id)){
+              rdma_mg->Deallocate_Local_RDMA_Slot(send_mr.addr, Message);
+              rdma_mg->Deallocate_Local_RDMA_Slot(mr_c.addr, FlushBuffer);
+              rdma_mg->Deallocate_Local_RDMA_Slot(receive_mr.addr, Message);
+              return Status::IOError("failed to poll send for data alignment"); 
+          }
+          
+          // 挂起等待 MN 返回隔离凭证
+          std::unique_lock<std::mutex> lck(*mtx_imme);
+          while (imm_num != *imme_data){
+              cv_imme->wait(lck);
+          }
+          
+          // ---------------------------------------------------------
+          // 🏁 接收并解析 MN 传回的“流式扁平化协议”凭证
+          // ---------------------------------------------------------
+          char* ret_ptr = (char*)receive_mr.addr;
+          
+          AlignedTableReturnHeader* ret_header = (AlignedTableReturnHeader*)ret_ptr;
+          assert(current_file_num == ret_header->file_num);
+          
+          // 🚨 删除了这行：uint32_t global_rkey = ret_header->rkey; (不再有全局越权钥匙)
+
+          ret_ptr += sizeof(AlignedTableReturnHeader);
+
+          *byte_len = 0;
+          *imme_data = 0;
+          lck.unlock();
+
+          // ---------------------------------------------------------
+          // 构建新 Meta 并装填解析出的 MR
+          // ---------------------------------------------------------
+          std::shared_ptr<RemoteMemTableMetaData> new_meta = 
+              std::make_shared<RemoteMemTableMetaData>(0, table_cache_, shard_target_node_id);
+          
+          // 强行把这本户口簿的户主改成 MN 的 ID！
+          new_meta->creator_node_id = shard_target_node_id;
+          new_meta->number = current_file_num;
+          new_meta->is_virtual = false; 
+          new_meta->smallest = current_smallest;
+          new_meta->largest = current_largest;
+          new_meta->level = target_level;
+          // 🌟 核心继承：给拆分出的真表上同一本户口！
+          new_meta->sub_level_id = target_sub_level_id; 
+          new_meta->table_type = byte_addressable;
+
+          uint64_t total_file_size = ret_header->index_mr.size + ret_header->filter_mr.size;
+
+          // 🌟 1. 循环解析 Data 块 (计算真正的 EndOffset)
+          uint64_t current_data_offset = 0;
+          for (uint32_t i = 0; i < ret_header->num_data_mrs; ++i) {
+              ChunkMRInfo* data_chunk = (ChunkMRInfo*)ret_ptr;
+              
+              ibv_mr* remote_data_mr = new ibv_mr();
+              remote_data_mr->addr = reinterpret_cast<void*>(data_chunk->addr);
+              // 🌟 核心修改 1：提取 Data 块自己的专属钥匙
+              remote_data_mr->rkey = data_chunk->rkey; 
+              remote_data_mr->length = data_chunk->size;
+
+              current_data_offset += data_chunk->size;
+              
+              // 使用 EndOffset 构建 Map 的 Key，满足 upper_bound 的搜索要求
+              uint64_t data_chunk_key = (static_cast<uint64_t>(current_file_num) << 32) | current_data_offset;
+              new_meta->remote_data_mrs.insert({data_chunk_key, remote_data_mr});
+              
+              total_file_size += data_chunk->size;
+              ret_ptr += sizeof(ChunkMRInfo);
+          }
+          
+          new_meta->file_size = total_file_size; // 总物理大小
+
+          // 🌟 2. 解析 Index 块
+          if (ret_header->index_mr.size > 0) {
+              ibv_mr* remote_index_mr = new ibv_mr();
+              remote_index_mr->addr = reinterpret_cast<void*>(ret_header->index_mr.addr);
+              // 🌟 核心修改 2：提取 Index 块自己的专属钥匙
+              remote_index_mr->rkey = ret_header->index_mr.rkey; 
+              remote_index_mr->length = ret_header->index_mr.size; 
+              
+              uint64_t index_chunk_key = (static_cast<uint64_t>(current_file_num) << 32) | ret_header->index_mr.size;
+              new_meta->remote_dataindex_mrs.insert({index_chunk_key, remote_index_mr});
+          }
+
+          // 🌟 3. 解析 Filter 块
+          if (ret_header->filter_mr.size > 0) {
+              ibv_mr* remote_filter_mr = new ibv_mr();
+              remote_filter_mr->addr = reinterpret_cast<void*>(ret_header->filter_mr.addr);
+              // 🌟 核心修改 3：提取 Filter 块自己的专属钥匙
+              remote_filter_mr->rkey = ret_header->filter_mr.rkey; 
+              remote_filter_mr->length = ret_header->filter_mr.size;
+              
+              uint64_t filter_chunk_key = (static_cast<uint64_t>(current_file_num) << 32) | ret_header->filter_mr.size;
+              new_meta->remote_filter_mrs.insert({filter_chunk_key, remote_filter_mr});
+          }
+
+          edit.AddFile(target_level, new_meta);
+          // ---------------------------------------------------------
+          // 🚀 修复 2：终极零拷贝缓存预热 (Zero-Copy Cache Insertion)
+          // 完全删除了中间的 memcpy 动作，彻底解放 CPU！
+          // ---------------------------------------------------------
+          auto table_rep = new Table::Rep(options_);
+          table_rep->_is_virtual = false; 
+          table_rep->status = Status::OK(); 
+          table_rep->remote_table = new_meta;
+          table_rep->cache_id = (options_.block_cache ? options_.block_cache->NewId() : 0);
+          
+          // 🌟 直接将 Builder 生成的成品对象“过继”给 Cache！
+          table_rep->index_block = index_block; 
+          table_rep->filter = filter_block;
+
+          Table* real_table = Table::CreateVirtualTable(table_rep); 
+          table_cache_->InsertVirtualTable(real_table); 
+
+          // ---------------------------------------------------------
+          // 🧹 打扫战场！将借用的 RDMA 槽位全部还给池子
+          // ---------------------------------------------------------
+          rdma_mg->Deallocate_Local_RDMA_Slot(send_mr.addr, Message);
+          rdma_mg->Deallocate_Local_RDMA_Slot(mr_c.addr, FlushBuffer); 
+          rdma_mg->Deallocate_Local_RDMA_Slot(receive_mr.addr, Message);
+
+      } // 离开 lock_guard 作用域，释放 RPC 发送锁！
+
+      // ---------------------------------------------------------
+      // 🚨 修复 3：极其重要，绝对不能 delete index_block 和 filter_block
+      // 因为它们的所有权已经移交给了 table_rep，析构会由 Table 自动接管！
+      // ---------------------------------------------------------
+      delete current_builder;
+      current_regions.clear();
+      current_sstable_size = 0;
+      last_end_addr = 0;
+      
+      // 开启下一个新表的循环构建
+      if (iter->Valid()) {
+        current_file_num = versions_->NewFileNumber();
+        current_builder = new TableBuilder_BACS(options_, Compact, shard_target_node_id);
+        current_builder->SetBypassRDMA(); 
+      }
+    }
+  }
+  delete iter;
+
+  // ---------------------------------------------------------
+  // 🏁 循环结束，一次性提交状态机
+  // ---------------------------------------------------------
+  std::unique_lock<std::mutex> lck_vs(superversion_memlist_mtx); 
+  Status s = versions_->LogAndApply(&edit);
+  if (s.ok()) {
+      InstallSuperVersion();
+      // 🌟 核心修复：状态机更新后，立刻精准超度这个旧的虚拟表！
+      // 通过读取 edit 里的死亡名单，绝对不会误伤其他正在运行的表。
+      for(const auto& iter : *edit.GetDeletedFiles()){
+        table_cache_->RetireObsoleteFile(std::get<1>(iter));
+      }
+
+  }
+  return s;
+}
+
 void DBImpl::NearDataCompaction(Compaction* c) {
   std::shared_ptr<RDMA_Manager> rdma_mg = env_->rdma_mg;
   // register the memory block from the remote memory
@@ -3315,7 +4004,296 @@ void DBImpl::ResetThreadLocalSuperVersions() {
 //    DEBUG("Check not Unref\n");
 //  }
 //}
+
+Status DBImpl::DoIndexMergeWithSubcompaction(CompactionState* compact) {
+  Compaction* c = compact->compaction;
+
+  // 1. 选取第一个 sub_level（而不是第一个文件）作为切分基准
+  std::shared_ptr<RemoteMemTableMetaData> first_file = nullptr;
+  std::vector<std::shared_ptr<RemoteMemTableMetaData>> partition_files;
+  uint64_t partition_total_size = 0;
+  if (c->num_input_files(0) > 0) {
+    first_file = c->input(0, 0);
+  } else if (c->num_input_files(1) > 0) {
+    first_file = c->input(1, 0);
+  }
+
+  if (first_file != nullptr) {
+    const int source_level = c->num_input_files(0) > 0 ? c->level() : (c->level() + 1);
+    const uint64_t target_sub_level_id = first_file->sub_level_id;
+
+    if (target_sub_level_id != 0) {
+      Version* current = versions_->current();
+      if (current != nullptr) {
+        current->Ref(0);
+
+        if (source_level >= 0 && source_level < config::kNumLevels) {
+          const auto& run_groups = current->tiering_runs_[source_level];
+          for (const auto& run : run_groups) {
+            if (run.is_indep || run.files.empty()) {
+              continue;
+            }
+            if (run.files[0]->sub_level_id != target_sub_level_id) {
+              continue;
+            }
+            partition_files = run.files;
+            break;
+          }
+        }
+
+        current->Unref(0);
+      }
+
+      // 兜底：如果当前 Version 里没找到，就直接在 compaction inputs 中按 sub_level_id 收集
+      if (partition_files.empty()) {
+        for (int which = 0; which < 2; ++which) {
+          const int current_level = c->level() + which;
+          if (current_level != source_level) {
+            continue;
+          }
+          for (int i = 0; i < c->num_input_files(which); ++i) {
+            const auto& f = c->input(which, i);
+            if (f != nullptr && f->sub_level_id == target_sub_level_id) {
+              partition_files.push_back(f);
+            }
+          }
+        }
+
+        std::sort(partition_files.begin(), partition_files.end(),
+                  [this](const std::shared_ptr<RemoteMemTableMetaData>& a,
+                         const std::shared_ptr<RemoteMemTableMetaData>& b) {
+                    return internal_comparator_.Compare(a->smallest, b->smallest) < 0;
+                  });
+      }
+    }
+
+    // sub_level_id == 0 代表独立文件，不属于一个可串联扫描的 run，退回单文件切分
+    if (partition_files.empty()) {
+      partition_files.push_back(first_file);
+    }
+
+    for (const auto& f : partition_files) {
+      if (f != nullptr) {
+        partition_total_size += f->file_size;
+      }
+    }
+  }
+
+  std::vector<std::string> exact_boundaries_str;
+  size_t target_threads = options_.MaxSubcompaction;
+  target_threads = std::max((size_t)1, target_threads);
+
+  // 2. 以整个 sub_level/run 的索引分布来切分边界
+  if (!partition_files.empty() && target_threads > 1) {
+    size_t total_index_entries = 0;
+    for (const auto& f : partition_files) {
+      if (f == nullptr) {
+        continue;
+      }
+      Iterator* index_iter = table_cache_->NewIndexIterator(ReadOptions(), f, nullptr);
+      if (index_iter && index_iter->status().ok()) {
+        for (index_iter->SeekToFirst(); index_iter->Valid(); index_iter->Next()) {
+          total_index_entries++;
+        }
+      }
+      if (index_iter) {
+        delete index_iter;
+      }
+    }
+
+    size_t step_size = total_index_entries / target_threads;
+    if (step_size == 0) {
+      step_size = 1;
+    }
+
+    size_t next_boundary_index = step_size;
+    size_t seen_entries = 0;
+    for (const auto& f : partition_files) {
+      if (f == nullptr || exact_boundaries_str.size() >= target_threads - 1) {
+        continue;
+      }
+      Iterator* index_iter = table_cache_->NewIndexIterator(ReadOptions(), f, nullptr);
+      if (index_iter && index_iter->status().ok()) {
+        for (index_iter->SeekToFirst();
+             index_iter->Valid() && exact_boundaries_str.size() < target_threads - 1;
+             index_iter->Next()) {
+          ++seen_entries;
+          if (seen_entries >= next_boundary_index) {
+            exact_boundaries_str.push_back(index_iter->key().ToString());
+            next_boundary_index += step_size;
+          }
+        }
+      }
+      if (index_iter) {
+        delete index_iter;
+      }
+    }
+  }
+
+  // 3. 组装最终任务分片 (安全转换 String 为 Slice)
+  compact->sub_compact_states.clear();
+  std::vector<Slice> slice_boundaries;
+  slice_boundaries.reserve(exact_boundaries_str.size());
+  for (const auto& str : exact_boundaries_str) {
+    slice_boundaries.emplace_back(str);
+  }
+
+  for (size_t i = 0; i <= slice_boundaries.size(); i++) {
+    Slice* start = i == 0 ? nullptr : &slice_boundaries[i - 1];
+    Slice* end = i == slice_boundaries.size() ? nullptr : &slice_boundaries[i];
+
+    uint64_t estimated_size = partition_total_size > 0 ? partition_total_size / target_threads : 0;
+    compact->sub_compact_states.emplace_back(c, start, end, estimated_size);
+  }
+
+  const size_t num_threads = compact->sub_compact_states.size();
+  // printf("🎯 [Precision Split] Sampled %zu exact boundaries from File #%lu. Executing %zu Threads.\n", 
+  //         exact_boundaries_str.size(), first_file ? first_file->number : 0, num_threads);
+  // 4. 后续并行逻辑保持不变...
+  const uint64_t start_micros = env_->NowMicros();
+  std::vector<port::Thread> thread_pool;
+  thread_pool.reserve(num_threads - 1);
+  for (size_t i = 1; i < num_threads; i++) {
+    thread_pool.emplace_back(&DBImpl::ProcessIndexCompaction, this,
+                             &compact->sub_compact_states[i]);
+  }
+
+  ProcessIndexCompaction(&compact->sub_compact_states[0]);
+
+  // 探针 2.1：检查是不是等子线程回家卡死了
+  // printf("⏳ [Master BG] Master thread waiting for %zu sub-threads to join...\n", thread_pool.size());
+  for (auto& thread : thread_pool) {
+    thread.join();
+  }
+  // printf("✅ [Master BG] All sub-threads joined successfully!\n");
+  // 5. 统计与应用结果
+  CompactionStats stats;
+  stats.micros = env_->NowMicros() - start_micros;
+  for (int which = 0; which < 2; which++) {
+    for (int i = 0; i < compact->compaction->num_input_files(which); i++) {
+      stats.bytes_read += compact->compaction->input(which, i)->file_size;
+    }
+  }
+  // 注意：这里计算 bytes_written 时也要小心结构体成员名
+  for (const auto& state : compact->sub_compact_states) {
+    for (const auto& out : state.outputs) {
+      stats.bytes_written += out.file_size;
+    }
+  }
+
+  // 探针 2.2：检查是不是在抢全局大锁时被前台/其他后台彻底卡死
+  // printf("🔒 [Master BG] Trying to lock superversion_memlist_mtx to install results...\n");
+  Status status;
+  {
+    std::unique_lock<std::mutex> l(superversion_memlist_mtx, std::defer_lock);
+    // printf("🔓 [Master BG] Lock acquired! Installing Compaction Results...\n");
+    
+    status = InstallCompactionResults(compact, &l);
+    InstallSuperVersion();
+    // printf("🌟 [Master BG] Version Installed successfully!\n");
+  }
+
+  // 6. 清理 Cache 并为新生成的表打上 Run ID (家族钢印)
+  if (status.ok()) {
+    // 驱逐被删除的旧表 Cache
+    for(const auto& iter : *compact->compaction->edit()->GetDeletedFiles()){
+      table_cache_->RetireObsoleteFile(std::get<1>(iter));
+    }
+    
+    // 给新生成的表统一分配 sub_level_id，标记它们属于同一个 Tiering Run
+    if (compact->compaction->edit()->GetNewFiles() != nullptr) {
+      uint64_t current_run_id = versions_->NewFileNumber(); 
+      for (const auto& iter : *compact->compaction->edit()->GetNewFiles()) {
+        auto meta = iter.second;
+        meta->sub_level_id = current_run_id; 
+      }
+      
+      // 🚨 极其关键：删除了在这里收集 group_task_files 并触发 BGBatchAlignmentWrapper 的代码！
+      // 一切对齐调度，全部交还给 MaybeScheduleFlushOrCompaction 统一决策！
+    }
+  }
+
+  if (!status.ok()) RecordBackgroundError(status);
+  write_stall_cv.notify_all();
+  return status;
+}
+
+
+void DBImpl::BGBatchAlignmentWrapper(void* arg) {
+    AlignmentGroupTaskArgs* task = reinterpret_cast<AlignmentGroupTaskArgs*>(arg);
+    
+    // 🌟 核心防御机制：在真正的后台逻辑执行前，抢先霸占这组表！
+    // 这样在前台或别的 Compaction 试图抓取它们时，就会因为 UnderCompaction == true 而跳过
+    for (auto& meta : task->group_metas) {
+        meta->UnderCompaction = true; 
+    }
+
+    // 移交给真正的后台执行者
+    task->db->DoBatchBackgroundAlignment(task->level, task->group_metas);
+    
+    
+    // 清理任务参数对象，防止内存泄漏
+    delete task;
+}
+
+void DBImpl::DoBatchBackgroundAlignment(int level, const std::vector<std::shared_ptr<RemoteMemTableMetaData>>& group_metas) {
+    // std::cout << "\n📦 [CN] Env BG-Thread starting Batch DataAlignment for " 
+    //           << group_metas.size() << " tables..." << std::endl;
+
+    for (const auto& meta : group_metas) {
+        Cache::Handle* handle = nullptr;
+        
+        // 🌟 在后台线程中安全获取 Table 句柄
+        Table* virtual_table = table_cache_->GetTableAndHandle(meta, &handle);
+
+        if (virtual_table != nullptr) {
+            // 注意：确认这里你们用的是 shard_target_node_id 还是 creator_node_id
+            uint8_t target_node_id = meta->shard_target_node_id; 
+            
+            // 直接复用单表对齐函数
+            Status align_status = DataAlignment(virtual_table, target_node_id);
+            
+            if (!align_status.ok()) {
+                std::cout << "❌ [CN] Async DataAlignment Error for Table " << meta->number 
+                          << ": " << align_status.ToString() << std::endl;
+            }
+
+            // 释放缓存句柄
+            table_cache_->ReleaseHandle(handle);
+        } else {
+            // std::cout << "⚠️ [CN] Async DataAlignment Skipped: Could not get handle for Table " 
+            //           << meta->number << std::endl;
+        }
+    }
+
+    // ---------------------------------------------------------
+    // 🏁 2. 批处理结束，统一打扫战场！
+    // ---------------------------------------------------------
+    {
+        // 加锁保护对 meta 状态的修改
+        // std::lock_guard<std::mutex> lock(superversion_memlist_mtx);
+        
+        // 🔓 A. 释放文件锁 (哪怕文件已经被废弃了，置为 false 也没有副作用)
+        for (auto& meta : group_metas) {
+            meta->UnderCompaction = false;
+        }
+        
+        // 🚨 删除了 current->in_progress[level].clear(); 
+        // 因为统一调度器下，DataAlignment 不再向 in_progress 里占坑了！
+    }
+
+    // 🔓 B. 释放全局层级锁！（核心替换）
+    // 放在锁外即可（因为是 atomic）。释放后，这层再次对 IndexMerge 和 Alignment 开放！
+    versions_->level_is_locked_[level].store(false, std::memory_order_release);
+
+    RemoveObsoleteFiles();
+    // 3. 唤醒可能正在苦苦等待的调度器
+    MaybeScheduleFlushOrCompaction();
+    // std::cout << "🎉 [CN] Env BG-Thread Batch DataAlignment finished!" << std::endl;
+}
+
 Status DBImpl::DoCompactionWorkWithSubcompaction(CompactionState* compact) {
+  std::cout << "wrong DBImpl::DoCompactionWorkWithSubcompaction!!!" << std::endl;
   Compaction* c = compact->compaction;
   c->GenSubcompactionBoundaries();
   auto boundaries = c->GetBoundaries();
@@ -3436,6 +4414,144 @@ Status DBImpl::DoCompactionWorkWithSubcompaction(CompactionState* compact) {
   // NOtifying all the waiting threads.
   write_stall_cv.notify_all();
   return status;
+}
+
+void DBImpl::ProcessIndexCompaction(SubcompactionState* sub_compact){
+  assert(sub_compact->builder == nullptr);
+  //Start and End are userkeys.
+  Slice* start = sub_compact->start;
+  Slice* end = sub_compact->end;
+  if (snapshots_.empty()) {
+    sub_compact->smallest_snapshot = versions_->LastSequence();
+  } else {
+    sub_compact->smallest_snapshot = snapshots_.oldest()->sequence_number();
+  }
+
+  Iterator* input = versions_->MakeIndexIterator(sub_compact->compaction);
+
+  // Release mutex while we're actually doing the compaction work
+  //  undefine_mutex.Unlock();
+  if (start != nullptr) {
+    InternalKey start_internal(*start, kMaxSequenceNumber, kValueTypeForSeek);
+    //tofix(ruihong): too much data copy for the seek here!
+    input->Seek(start_internal.Encode());
+    // The sstable range is (start, end]
+    input->Next();
+  } else {
+    input->SeekToFirst();
+  }
+#ifndef NDEBUG
+  int Not_drop_counter = 0;
+  int number_of_key = 0;
+#endif
+  Status status;
+  // TODO: try to create two ikey for parsed key, they can in turn represent the current user key
+  //  and former one, which can save the data copy overhead.
+  ParsedInternalKey ikey;
+  std::string current_user_key;
+  bool has_current_user_key = false;
+  SequenceNumber last_sequence_for_key = kMaxSequenceNumber;
+  Slice key;
+  assert(input->Valid());
+#ifndef NDEBUG
+  printf("first key is %s", input->key().ToString().c_str());
+#endif
+
+  // 🌟 物理跳转(Scan 退化)统计指标
+  uint64_t current_jump_count = 0;
+  uint64_t last_file_num = 0; 
+
+  while (input->Valid() && !shutting_down_.load(std::memory_order_acquire)) {
+    key = input->key();
+
+    bool drop = false;
+    if (!ParseInternalKey(key, &ikey)) {
+      // Do not hide error keys
+      current_user_key.clear();
+      has_current_user_key = false;
+      last_sequence_for_key = kMaxSequenceNumber;
+    } else {
+      if (!has_current_user_key ||
+          user_comparator()->Compare(ikey.user_key, Slice(current_user_key)) !=
+          0) {
+        // First occurrence of this user key
+        current_user_key.assign(ikey.user_key.data(), ikey.user_key.size());
+        has_current_user_key = true;
+        last_sequence_for_key = kMaxSequenceNumber;
+      }
+
+      if (last_sequence_for_key <= sub_compact->smallest_snapshot) {
+        // Hidden by an newer entry for same user key
+        drop = true;  // (A)
+      }
+
+      last_sequence_for_key = ikey.sequence;
+    }
+#ifndef NDEBUG
+    number_of_key++;
+#endif
+    if (!drop) {
+      // Open output file if necessary
+      if (sub_compact->builder == nullptr) {
+        status = OpenCompactionOutputFile(sub_compact);
+        if (!status.ok()) {
+          break;
+        }
+      }
+      if (sub_compact->builder->NumEntries() == 0) {
+        sub_compact->current_output()->smallest.DecodeFrom(key);
+      }
+#ifndef NDEBUG
+      Not_drop_counter++;
+#endif
+
+      // -----------------------------------------------------------------
+      // 🌟 解析 combined_offset，提取底层的 file_num，统计物理跳转
+      // -----------------------------------------------------------------
+      BlockHandle handle;
+      Slice handle_input = input->value();
+      Status s = handle.DecodeFrom(&handle_input);
+      
+      if (s.ok()) {
+        uint64_t combined_offset = handle.offset();
+        uint64_t current_file_num = combined_offset >> 32;
+
+        if (last_file_num != 0 && current_file_num != last_file_num) {
+          current_jump_count++;
+        }
+        last_file_num = current_file_num;
+      }
+
+      sub_compact->builder->AddIndex(key, input->value());
+    }
+
+    if (end != nullptr &&
+        user_comparator()->Compare(ExtractUserKey(key), *end) >= 0) {
+      break;
+    }
+    input->Next();
+  }
+
+#ifndef NDEBUG
+  printf("For compaction, Total number of key touched is %d, KV left is %d\n", number_of_key,
+         Not_drop_counter);
+#endif
+
+  if (status.ok() && shutting_down_.load(std::memory_order_acquire)) {
+    status = Status::IOError("Deleting DB during compaction");
+  }
+  if (status.ok() && sub_compact->builder != nullptr) {
+    sub_compact->current_output()->largest.DecodeFrom(key);// The SSTable for subcompaction range will be (start, end]
+    
+    // 🌟 将该线程负责的 Subcompaction 的跳跃次数记录下来
+    sub_compact->current_output()->jump_count = current_jump_count; 
+
+    status = FinishIndexMergeFile(sub_compact, input);
+  }
+  if (status.ok()) {
+    status = input->status();
+  }
+  delete input;
 }
 
 void DBImpl::ProcessKeyValueCompaction(SubcompactionState* sub_compact){
@@ -3607,6 +4723,332 @@ void DBImpl::ProcessKeyValueCompaction(SubcompactionState* sub_compact){
   delete input;
 //  input = nullptr;
 }
+
+Status DBImpl::DoIndexMerge(CompactionState* compact) {
+  // std::cout << "do index merge begin!" << std::endl;
+  const uint64_t start_micros = env_->NowMicros();
+  int64_t imm_micros = 0;  // Micros spent doing imm_ compactions
+
+  Log(options_.info_log, "Merging %d@%d + %d@%d file indexes",
+      compact->compaction->num_input_files(0), compact->compaction->level(),
+      compact->compaction->num_input_files(1),
+      compact->compaction->level() + 1);
+
+  assert(versions_->NumLevelFiles(compact->compaction->level()) > 0);
+  assert(compact->builder == nullptr);
+
+  if (snapshots_.empty()) {
+    compact->smallest_snapshot = versions_->LastSequence();
+  } else {
+    compact->smallest_snapshot = snapshots_.oldest()->sequence_number();
+  }
+
+  Iterator* input = versions_->MakeIndexIterator(compact->compaction);
+
+  input->SeekToFirst();
+#ifndef NDEBUG
+  int Not_drop_counter = 0;
+  int number_of_key = 0;
+#endif
+  Status status;
+  ParsedInternalKey ikey;
+  std::string current_user_key;
+  bool has_current_user_key = false;
+  SequenceNumber last_sequence_for_key = kMaxSequenceNumber;
+  std::string key;
+  assert(input->Valid());
+#ifndef NDEBUG
+  printf("first key is %s", input->key().ToString().c_str());
+#endif
+  
+  // 🌟 物理跳转(Scan 退化)统计指标
+  uint64_t current_jump_count = 0;
+  uint64_t last_file_num = 0;  // 记录上一个 Index Entry 指向的真实物理文件号
+  
+  while (input->Valid() && !shutting_down_.load(std::memory_order_acquire)) {
+    key = input->key().ToString();
+    assert(input->Valid());
+    assert(*key.data() == 0);
+
+    // Handle key/value, add to state, etc.
+    bool drop = false;
+    if (!ParseInternalKey(key, &ikey)) {
+      current_user_key.clear();
+      has_current_user_key = false;
+      last_sequence_for_key = kMaxSequenceNumber;
+    } else {
+      if (!has_current_user_key ||
+          user_comparator()->Compare(ikey.user_key, Slice(current_user_key)) !=
+              0) {
+        current_user_key.assign(ikey.user_key.data(), ikey.user_key.size());
+        has_current_user_key = true;
+        last_sequence_for_key = kMaxSequenceNumber;
+      }
+      if (last_sequence_for_key <= compact->smallest_snapshot) {
+        drop = true;  // (A)
+      }
+
+      last_sequence_for_key = ikey.sequence;
+    }
+#ifndef NDEBUG
+    number_of_key++;
+#endif
+    if (!drop) {
+      if (compact->builder == nullptr) {
+        status = OpenCompactionOutputFile(compact);
+        if (!status.ok()) {
+          break;
+        }
+      }
+      if (compact->builder->NumEntries() == 0) {
+        compact->current_output()->smallest.DecodeFrom(key);
+      }
+#ifndef NDEBUG
+      Not_drop_counter++;
+#endif
+      
+      Slice value = input->value(); // 这里存放的是序列化后的 BlockHandle
+
+      // -----------------------------------------------------------------
+      // 🌟 解析 combined_offset，提取底层的 file_num，统计物理跳转
+      // -----------------------------------------------------------------
+      BlockHandle handle;
+      Slice handle_input = value;
+      Status s = handle.DecodeFrom(&handle_input);
+      
+      if (s.ok()) {
+        uint64_t combined_offset = handle.offset();
+        uint64_t current_file_num = combined_offset >> 32;
+
+        if (last_file_num != 0 && current_file_num != last_file_num) {
+          current_jump_count++;
+        }
+        last_file_num = current_file_num;
+      }
+      compact->builder->AddIndex(key, input->value()); 
+
+      // 取消 FileSize 判定截止 SSTable 文件，因此永远只产生一个表
+    }
+    
+    input->Next();
+  }
+
+#ifndef NDEBUG
+  printf("For compaction, Total number of key touched is %d, KV left is %d\n", number_of_key,
+         Not_drop_counter);
+#endif
+  
+  if (status.ok() && shutting_down_.load(std::memory_order_acquire)) {
+    status = Status::IOError("Deleting DB during compaction");
+  }
+  if (status.ok() && compact->builder != nullptr) {
+    compact->current_output()->largest.DecodeFrom(key);
+    compact->current_output()->jump_count = current_jump_count;
+    assert(*compact->current_output()->largest.user_key().data() == 0);
+
+    status = FinishIndexMergeFile(compact, input);
+  }
+  if (status.ok()) {
+    status = input->status();
+  }
+  delete input;
+  input = nullptr;
+
+  CompactionStats stats;
+  stats.micros = env_->NowMicros() - start_micros - imm_micros;
+  for (int which = 0; which < 2; which++) {
+    for (int i = 0; i < compact->compaction->num_input_files(which); i++) {
+      stats.bytes_read += compact->compaction->input(which, i)->file_size;
+    }
+  }
+
+  assert(compact->outputs.size() == 1); 
+  stats.bytes_written += compact->outputs[0].file_size;
+  
+  undefine_mutex.Lock();
+  stats_[compact->compaction->level() + 1].Add(stats);
+
+  if (status.ok()) {
+    std::unique_lock<std::mutex> l(superversion_memlist_mtx, std::defer_lock);
+    status = InstallCompactionResults(compact, &l);
+    InstallSuperVersion();
+  }
+  undefine_mutex.Unlock();
+  
+  if (status.ok()) {
+    // for(const auto& iter : *compact->compaction->edit()->GetDeletedFiles()){
+    //   assert(table_cache_ != nullptr);
+    //   std::cout << "erase file: " << std::get<1>(iter) << std::endl;
+    //   table_cache_->Evict(std::get<1>(iter), std::get<2>(iter));
+    // }
+    assert(compact->compaction->edit()->GetNewFiles() != nullptr);
+
+    // -------------------------------------------------------------------
+    // 🌟 智能调度：单线程只产出一个表，直接打钢印并投递单表对齐任务！
+    // -------------------------------------------------------------------
+    if (compact->compaction->edit()->GetNewFiles() != nullptr) {
+      // 依然申请一个家族 ID，保持与 Tiering 系统其余部分的元数据格式统一
+      uint64_t current_run_id = versions_->NewFileNumber(); 
+      
+      for (const auto& iter : *compact->compaction->edit()->GetNewFiles()) {
+        auto meta = iter.second;
+        
+        // 赋予身份
+        meta->sub_level_id = current_run_id; 
+        
+        // 独立判决，直接抛给轻量级的原生单表调度器
+        if (ShouldTriggerDataAlignment(meta)) {
+          AlignmentTaskArgs* task = new AlignmentTaskArgs{this, meta};
+          env_->Schedule(&DBImpl::BGAlignmentWrapper, task);
+        }
+      }
+    }
+  }
+  if (!status.ok()) {
+    RecordBackgroundError(status);
+  }
+  VersionSet::LevelSummaryStorage tmp;
+  Log(options_.info_log, "compacted to: %s", versions_->LevelSummary(&tmp));
+  
+  // std::cout << "do index merge end!" << std::endl;
+  
+  return status;
+}
+
+// 这是一个静态函数，Env 的线程池会调用它
+void DBImpl::BGAlignmentWrapper(void* arg) {
+    AlignmentTaskArgs* task = reinterpret_cast<AlignmentTaskArgs*>(arg);
+    // 转发给真正的非静态成员函数
+    task->db->DoBackgroundAlignment(task->meta);
+    // 任务执行完，释放包装器内存
+    delete task; 
+}
+
+// 这是真正的后台对齐执行者
+void DBImpl::DoBackgroundAlignment(std::shared_ptr<RemoteMemTableMetaData> meta) {
+    Cache::Handle* handle = nullptr;
+    
+    // 🌟 在后台线程中安全获取 Table 句柄
+    Table* virtual_table = table_cache_->GetTableAndHandle(meta, &handle);
+
+    if (virtual_table != nullptr) {
+        uint8_t target_node_id = meta->shard_target_node_id;
+        
+        // std::cout << "⚙️ [CN] Env BG-Thread processing DataAlignment for Table " 
+        //           << meta->number << "..." << std::endl;
+        
+        Status align_status = DataAlignment(virtual_table, target_node_id);
+        
+        if (!align_status.ok()) {
+            std::cout << "❌ [CN] Async DataAlignment Error for Table " << meta->number 
+                      << ": " << align_status.ToString() << std::endl;
+        }
+
+        // 释放缓存句柄
+        table_cache_->ReleaseHandle(handle);
+    }
+}
+
+bool DBImpl::ShouldTriggerDataAlignment(std::shared_ptr<RemoteMemTableMetaData> meta) {
+    // 1. 🛡️ 并发护盾：如果该虚拟表正在被 IndexMerge 或其他后台线程操作，直接放过它！
+    if (meta->UnderCompaction) {
+        return false;
+    }
+
+    // 2. 获取真实的物理占用大小与逻辑大小
+    uint64_t physical_pinned_size = meta->physical_size; 
+    uint64_t logical_size = meta->file_size;
+
+    // 3. 计算历史垃圾率
+    double garbage_ratio = 0.0;
+    if (physical_pinned_size > logical_size) {
+        garbage_ratio = static_cast<double>(physical_pinned_size - logical_size) / physical_pinned_size;
+    }
+
+    // 4. 🌟 真正的 Scan 性能杀手：物理跳转次数 (守护读性能)
+    uint64_t jumps = meta->jump_count;
+
+    bool need_alignment = (garbage_ratio >= options_.garbage_ratio_threshold) || 
+                          (jumps >= options_.jump_count_threshold);
+
+    std::cout << "📊 [Alignment Score] Table: " << meta->number 
+              << " | Garbage: " << garbage_ratio * 100 << "%"
+              << " | Scan Jumps: " << jumps 
+              << " | Trigger? " << (need_alignment ? "YES 🚀" : "NO 💤") 
+              << std::endl;
+
+    // 5. 🔒 宣告主权：如果决定触发 DataAlignment，立即将该表标记为“正在合并”
+    if (need_alignment) {
+        meta->UnderCompaction = true;
+    }
+
+    return need_alignment;
+}
+
+bool DBImpl::ShouldTriggerGroupDataAlignment(int level, const std::vector<std::shared_ptr<RemoteMemTableMetaData>>& group_metas) {
+    if (group_metas.empty()) return false;
+
+    // 🔒 依然需要大锁，保护 Version 读取和并发状态评估
+    // std::lock_guard<std::mutex> lock(superversion_memlist_mtx);
+
+    Version* current = versions_->current();
+    
+    // 🌟 保留这个判断作为双保险：
+    // 如果原生的 IndexMerge 还在收尾，或者碰巧有残留，立刻退让
+    if (!current->in_progress[level].empty()) {
+        return false;
+    }
+
+    // 🛡️ 检查文件锁：防其他并发任务撞车
+    for (const auto& meta : group_metas) {
+        if (meta->UnderCompaction) {
+            return false;
+        }
+    }
+
+    uint64_t total_physical_size = 0;
+    uint64_t total_logical_size = 0;
+    uint64_t total_jumps = 0;
+
+    // 🌍 宏观累加：把这一批兄弟表当成一个巨大的虚拟表来算总账
+    for (const auto& meta : group_metas) {
+        total_physical_size += meta->physical_size;
+        total_logical_size += meta->file_size;
+        total_jumps += meta->jump_count;
+    }
+
+    // 计算这整个 Sorted Run（家族）的历史垃圾率
+    double group_garbage_ratio = 0.0;
+    if (total_physical_size > total_logical_size) {
+        group_garbage_ratio = static_cast<double>(total_physical_size - total_logical_size) / total_physical_size;
+    }
+
+    bool need_alignment = (group_garbage_ratio >= /*options_.garbage_ratio_threshold*/1) || 
+                          (total_jumps >= options_.jump_count_threshold);
+
+    uint64_t run_id = group_metas[0]->sub_level_id; // 家族钢印
+
+    // std::cout << "📊 [Group Alignment Score] Run ID: " << run_id 
+    //           << " | Tables: " << group_metas.size()
+    //           << " | Group Garbage: " << group_garbage_ratio * 100 << "%"
+    //           << " | Group Scan Jumps: " << total_jumps 
+    //           << " | Trigger? " << (need_alignment ? "YES 🚀" : "NO 💤") 
+    //           << std::endl;
+
+    if (need_alignment) {
+        // 🔒 宣告主权：只上文件级的小锁！
+        for (auto& meta : group_metas) {
+            meta->UnderCompaction = true;
+        }
+
+        // 🚨【已删除】旧版本的 current->in_progress[level].insert(...)
+        // 为什么删除？因为现在我们在 MaybeScheduleFlushOrCompaction 外部获取这个 true 返回值后，
+        // 会统一执行 level_is_locked_[level].store(true)，那才是真正的防撞车大锁！
+    }
+
+    return need_alignment;
+}
+
 Status DBImpl::DoCompactionWork(CompactionState* compact) {
   const uint64_t start_micros = env_->NowMicros();
   int64_t imm_micros = 0;  // Micros spent doing imm_ compactions
@@ -4044,6 +5486,18 @@ Status DBImpl::Get(const ReadOptions& options, const Slice& key,
   //TOthink: whether we need a lock for the dereference
   ReturnAndCleanupSuperVersion(sv);
   return s;
+}
+
+Iterator* DBImpl::NewIterator(const ReadOptions& options, const Slice& key) {
+  SequenceNumber latest_snapshot;
+  uint32_t seed;
+  Iterator* iter = NewInternalIterator(options, &latest_snapshot, &seed);
+  return NewDBIterator(this, user_comparator(), iter,
+                       (options.snapshot != nullptr
+                            ? static_cast<const SnapshotImpl*>(options.snapshot)
+                                  ->sequence_number()
+                            : latest_snapshot),
+                       seed);
 }
 
 Iterator* DBImpl::NewIterator(const ReadOptions& options) {
@@ -4668,13 +6122,44 @@ bool DBImpl::GetProperty(const Slice& property, std::string* value) {
   } else if (in == "sstables") {
     *value = versions_->current()->DebugString();
     return true;
-  } else if (in == "approximate-memory-usage") {
-    size_t total_usage = options_.block_cache->TotalCharge();
-    if (mem) {
-      total_usage += mem->ApproximateMemoryUsage();
-    }
+  } else if (in == "approximate-memory-usage" ||
+             in == "memory-usage-breakdown") {
+    const size_t mutable_memtable_usage =
+        mem ? mem->ApproximateMemoryUsage() : 0;
+    const size_t immutable_memtable_usage =
+        imm_.ApproximateMemoryUsageExcludingLast();
+    const size_t memtable_usage =
+        mutable_memtable_usage + immutable_memtable_usage;
+    const size_t table_cache_entries =
+        table_cache_ != nullptr ? table_cache_->EntryCount() : 0;
+    const size_t table_cache_local_usage =
+        table_cache_ != nullptr ? table_cache_->TotalLocalBytes() : 0;
+    const size_t data_cache_usage =
+        options_.block_cache != nullptr ? options_.block_cache->TotalCharge() : 0;
+    const size_t total_usage =
+        memtable_usage + table_cache_local_usage + data_cache_usage;
 
-    total_usage += imm_.ApproximateMemoryUsageExcludingLast();
+    if (in == "memory-usage-breakdown") {
+      char buf[512];
+      std::snprintf(
+          buf, sizeof(buf),
+          "memtable_bytes: %llu\n"
+          "  mutable_memtable_bytes: %llu\n"
+          "  immutable_memtable_bytes: %llu\n"
+          "table_cache_entries: %llu\n"
+          "table_cache_local_bytes: %llu\n"
+          "data_cache_bytes: %llu\n"
+          "total_tracked_bytes: %llu",
+          static_cast<unsigned long long>(memtable_usage),
+          static_cast<unsigned long long>(mutable_memtable_usage),
+          static_cast<unsigned long long>(immutable_memtable_usage),
+          static_cast<unsigned long long>(table_cache_entries),
+          static_cast<unsigned long long>(table_cache_local_usage),
+          static_cast<unsigned long long>(data_cache_usage),
+          static_cast<unsigned long long>(total_usage));
+      value->append(buf);
+      return true;
+    }
 
     char buf[50];
     std::snprintf(buf, sizeof(buf), "%llu",
@@ -4724,7 +6209,7 @@ DB::~DB() = default;
 Status DB::Open(const Options& options, const std::string& dbname, DB** dbptr) {
   *dbptr = nullptr;
 
-  if (options.ShardInfo == nullptr){
+  if (options.StringShardInfo == nullptr){
     //If it is not sharded
     DBImpl* impl = new DBImpl(options, dbname);
     impl->undefine_mutex.Lock();

@@ -44,14 +44,14 @@ TimberSaw::Memory_Node_Keeper::Memory_Node_Keeper(bool use_sub_compaction,
     size_t table_size = 10*1024*1024;
     rdma_mg = std::make_shared<RDMA_Manager>(config, table_size); //set memory server node id as 1.
 //    rdma_mg = new RDMA_Manager(config, table_size);
-    rdma_mg->Mempool_initialize(FlushBuffer, RDMA_WRITE_BLOCK, 0);
+    rdma_mg->Mempool_initialize(FlushBuffer, RDMA_WRITE_BLOCK, RDMA_WRITE_BLOCK * 256);
     if (opts->compression != kNoCompression) {
-      rdma_mg->Mempool_initialize(FilterChunk, FILTER_BLOCK_COMPRESSION, 0);
+      rdma_mg->Mempool_initialize(FilterChunk, FILTER_BLOCK_COMPRESSION, FILTER_BLOCK_COMPRESSION * 256);
     }else{
-      rdma_mg->Mempool_initialize(FilterChunk, FILTER_BLOCK, 0);
+      rdma_mg->Mempool_initialize(FilterChunk, FILTER_BLOCK, FILTER_BLOCK * 256);
     }
-    rdma_mg->Mempool_initialize(IndexChunk, INDEX_BLOCK_BIG, 0);
-    rdma_mg->Mempool_initialize(IndexChunk_Small, INDEX_BLOCK_SMALL, 0);
+    rdma_mg->Mempool_initialize(IndexChunk, INDEX_BLOCK_BIG, INDEX_BLOCK_BIG * 64);
+    rdma_mg->Mempool_initialize(IndexChunk_Small, INDEX_BLOCK_SMALL, INDEX_BLOCK_SMALL * 256);
 
 //    rdma_mg->Mempool_initialize(FlushBuffer, RDMA_WRITE_BLOCK, 0);
     //TODO: actually we don't need Prefetch buffer.
@@ -160,7 +160,13 @@ TimberSaw::Memory_Node_Keeper::Memory_Node_Keeper(bool use_sub_compaction,
     ((Memory_Node_Keeper*)p->db)->PersistSSTables(p->func_args);
     delete static_cast<BGThreadMetadata*>(thread_args);
   }
-
+  void Memory_Node_Keeper::RPC_Data_Alignment_Dispatch(void* thread_args) {
+    BGThreadMetadata* p = static_cast<BGThreadMetadata*>(thread_args);
+    // 调用你真正的处理逻辑
+    ((Memory_Node_Keeper*)p->db)->data_alignment_handler(p->func_args);
+    // 释放元数据对象，防止内存泄漏
+    delete static_cast<BGThreadMetadata*>(thread_args);
+  }
 
 //  void Memory_Node_Keeper::BackgroundCompaction(void* p) {
 //  //  write_stall_mutex_.AssertNotHeld();
@@ -751,6 +757,7 @@ printf("For compaction, Total number of key touched is %d, KV left is %d\n", num
 Status Memory_Node_Keeper::DoCompactionWorkWithSubcompaction(
     CompactionState* compact, std::string& client_ip) {
   Compaction* c = compact->compaction;
+  std::cout << "wrong Memory_Node_Keeper::DoCompactionWorkWithSubcompaction!!!" << std::endl;
   // TODO need to check the snapeshot in the compute node. Or modify the logic in get()
   c->GenSubcompactionBoundaries();
   auto boundaries = c->GetBoundaries();
@@ -1308,6 +1315,7 @@ Status Memory_Node_Keeper::InstallCompactionResultsToComputePreparation(
       const CompactionOutput& out = compact->outputs[i];
       std::shared_ptr<RemoteMemTableMetaData> meta = std::make_shared<RemoteMemTableMetaData>(1);
       meta->shard_target_node_id = rdma_mg->node_id; //this id is important.
+      meta->creator_node_id = rdma_mg->node_id;
       //TODO make all the metadata written into out
 //      meta->number = out.number;
       meta->file_size = out.file_size;
@@ -1330,6 +1338,7 @@ Status Memory_Node_Keeper::InstallCompactionResultsToComputePreparation(
         std::shared_ptr<RemoteMemTableMetaData> meta =
             std::make_shared<RemoteMemTableMetaData>(1);
         meta->shard_target_node_id = rdma_mg->node_id; //this id is important.
+        meta->creator_node_id = rdma_mg->node_id;
         // TODO make all the metadata written into out
 //        meta->number = out.number;
         meta->file_size = out.file_size;
@@ -1418,6 +1427,11 @@ Status Memory_Node_Keeper::InstallCompactionResultsToComputePreparation(
     printf("\ncheckpoint4\n");
     if (rdma_mg->connection_counter.load() == rdma_mg->compute_nodes.size()
         && rdma_mg->node_id == 0){
+      printf("[MN sync] starting reusable compute barrier thread after %" PRIu64
+             "/%zu compute nodes connected\n",
+             rdma_mg->connection_counter.load(),
+             rdma_mg->compute_nodes.size());
+      fflush(stdout);
       std::thread thread_sync(&RDMA_Manager::sync_with_computes_Mside, rdma_mg.get());
       //Need to be detached.
       thread_sync.detach();
@@ -1496,6 +1510,8 @@ Status Memory_Node_Keeper::InstallCompactionResultsToComputePreparation(
       *receive_msg_buf = *(RDMA_Request*)recv_mr[buffer_position].addr;
 //      memcpy(receive_msg_buf, recv_mr[buffer_position].addr, sizeof(RDMA_Request));
 
+      // std::cout << "🚨 [MN-Loop] 收到 CN 发来的包裹！指令 ID: " << receive_msg_buf->command << std::endl;
+      
       // copy the pointer of receive buf to a new place because
       // it is the same with send buff pointer.
       //TODO(chuqing): breakpoint here, no use
@@ -1583,7 +1599,34 @@ Status Memory_Node_Keeper::InstallCompactionResultsToComputePreparation(
                                             compute_node_id,
                                             client_ip);
         printf("RPC: CPU utilization is %f\n", TimberSaw::Memory_Node_Keeper::rdma_mg->rpter.getCurrentValue());
+      
+      // =========================================================================
+      // 🌟 新增：拦截并分发 data_alignment 指令给后台线程池！
+      // =========================================================================
+      } else if (receive_msg_buf->command == data_alignment) {
+        // 1. 马上给网卡补充一个空的 receive buffer
+        rdma_mg->post_receive<RDMA_Request>(&recv_mr[buffer_position],
+                                            compute_node_id,
+                                            client_ip);
+                                            
+        // 2. 打包参数
+        Arg_for_handler* argforhandler = new Arg_for_handler{
+            .request = receive_msg_buf,
+            .client_ip = client_ip,
+            .target_node_id = compute_node_id
+        };
+        
+        // 3. 封装进元数据结构
+        BGThreadMetadata* thread_pool_args = new BGThreadMetadata{
+            .db = this, 
+            .func_args = argforhandler
+        };
+        
+        // 4. 🌟 使用我们刚刚写好的统一分发函数！
+        Compactor_pool_.Schedule(&Memory_Node_Keeper::RPC_Data_Alignment_Dispatch, thread_pool_args);
+        // std::thread(&Memory_Node_Keeper::RPC_Data_Alignment_Dispatch, thread_pool_args).detach();
 
+      // =========================================================================
       } else {
         printf("corrupt message from client. %d\n", receive_msg_buf->command);
         assert(false);
@@ -1659,6 +1702,7 @@ int Memory_Node_Keeper::server_sock_connect(const char* servername, int port) {
         std::string client_id =
             std::string(
                 inet_ntoa(((struct sockaddr_in*)(&address))->sin_addr)) +
+                    ":"+
                     std::to_string(((struct sockaddr_in*)(&address))->sin_port);
         // Client id must be composed of ip address and port number.
         std::cout << "connection built up from" << client_id << std::endl;
@@ -2107,6 +2151,340 @@ int Memory_Node_Keeper::server_sock_connect(const char* servername, int port) {
       delete (Arg_for_handler*)arg;
   }
 
+  Status Memory_Node_Keeper::DoDataAlignmentWork(
+    RemoteMemTableMetaData* virtual_meta, 
+    Slice virtual_index_slice, 
+    Slice physical_filter_slice,
+    RemoteMemTableMetaData* physical_meta) {
+    
+    // std::shared_ptr<RDMA_Manager> rdma_mg = virtual_meta->rdma_mg;
+    // if (!rdma_mg) return Status::Corruption("RDMA Manager is null in meta");
+
+    // // 1. 初始化读取器，解析 CN 传来的虚拟 Index（充当拷贝配方）
+    // BlockContents index_contents;
+    // index_contents.data = virtual_index_slice;
+    // index_contents.cachable = false;
+    // index_contents.heap_allocated = false;
+    // Block virtual_index_block(index_contents);
+    
+    // // 请替换为你实际的 Comparator，比如 user_comparator() 等
+    // Iterator* iiter = virtual_index_block.NewIterator(BytewiseComparator()); 
+
+    // // 2. 准备构建全新的物理 Index
+    // // Options opts; // 如果需要 options 请在此处获取
+    // BlockBuilder physical_index_builder(new Options()); 
+    // uint32_t current_data_offset = 0;
+    // bool is_first_block = true;
+
+    // // 我们假设 CN 已经为这个新 SSTable 分配好了全新的 file_num，并放在了 virtual_meta->number 里
+    // // 如果 CN 没有分配，你也可以在这里通过 versions_->NewFileNumber() 自己申请
+    // uint64_t new_file_num = virtual_meta->number; 
+    // physical_meta->number = new_file_num;
+
+    // // 3. 严格按 Index 顺序遍历，保证物理数据的全局有序
+    // for (iiter->SeekToFirst(); iiter->Valid(); iiter->Next()) {
+    //     Slice key = iiter->key();
+
+    //     // --- 3.1 解构虚拟 Index 里的旧 file_num 和旧 offset ---
+    //     Slice index_value = iiter->value();
+    //     if (index_value.size() < 8) {
+    //         delete iiter;
+    //         return Status::Corruption("Index value too short to contain file number");
+    //     }
+    //     uint64_t old_file_num = DecodeFixed64(index_value.data());
+    //     Slice handle_slice(index_value.data() + 8, index_value.size() - 8);
+    //     BlockHandle old_bhandle;
+    //     old_bhandle.DecodeFrom(&handle_slice);
+
+    //     // --- 3.2 在 Meta 映射表中寻找真实的源物理内存块 ---
+    //     ibv_mr* old_mr = nullptr;
+    //     uint32_t old_chunk_offset = 0;
+    //     auto file_it = virtual_meta->multiple_remote_data_mrs.find(old_file_num);
+    //     if (file_it != virtual_meta->multiple_remote_data_mrs.end()) {
+    //         auto& offset_map = file_it->second;
+    //         // 找到包含该旧偏移量的 MR
+    //         auto mr_it = offset_map.upper_bound(old_bhandle.offset());
+    //         if (mr_it != offset_map.begin()) --mr_it;
+    //         if (mr_it != offset_map.end()) {
+    //             old_chunk_offset = mr_it->first;
+    //             old_mr = mr_it->second;
+    //         }
+    //     }
+
+    //     if (old_mr == nullptr) {
+    //         delete iiter;
+    //         return Status::Corruption("Cannot find remote MR for the decoded old_file_num");
+    //     }
+
+    //     // --- 3.3 零网络开销：本地 Memcpy 搬运数据 ---
+    //     // 精确计算出 Data Block 在 MN 内存中的实际起始指针
+    //     char* src_addr = static_cast<char*>(old_mr->addr) + (old_bhandle.offset() - old_chunk_offset);
+    //     size_t block_size = old_bhandle.size() + kBlockTrailerSize; // 补上 Type+CRC 尾部
+
+    //     ibv_mr* new_mr = new ibv_mr();
+    //     rdma_mg->Allocate_Local_RDMA_Slot(*new_mr, FlushBuffer);
+    //     memcpy(new_mr->addr, src_addr, block_size);
+    //     new_mr->length = block_size;
+
+    //     // 注册到新的单层物理 Meta 中
+    //     physical_meta->remote_data_mrs[current_data_offset] = new_mr;
+
+    //     // --- 3.4 核心：重写真实的物理 Index Entry ---
+    //     std::string new_index_value;
+    //     PutFixed64(&new_index_value, new_file_num); // 写入全新的 file_num
+
+    //     BlockHandle new_bhandle;
+    //     new_bhandle.set_offset(current_data_offset); // 写入连续紧凑的新 offset
+    //     new_bhandle.set_size(old_bhandle.size());    // Data Block 大小保持不变
+    //     new_bhandle.EncodeTo(&new_index_value);
+
+    //     physical_index_builder.Add(key, new_index_value);
+
+    //     // --- 3.5 更新边界元数据 ---
+    //     if (is_first_block) {
+    //         physical_meta->smallest.DecodeFrom(key); // 或者从 Data Block 内提取更精确的 smallest
+    //         is_first_block = false;
+    //     }
+    //     physical_meta->largest.DecodeFrom(key);
+        
+    //     current_data_offset += block_size;
+    // }
+    
+    // physical_meta->file_size = current_data_offset;
+    // delete iiter; // 释放虚拟 Index 迭代器
+
+    // // --- 4. 生成并保存全新的物理 Index Block ---
+    // Slice final_index_slice = physical_index_builder.Finish();
+    // if (final_index_slice.size() > 0) {
+    //     ibv_mr* index_mr = new ibv_mr();
+    //     rdma_mg->Allocate_Local_RDMA_Slot(*index_mr, FlushBuffer); 
+    //     memcpy(index_mr->addr, final_index_slice.data(), final_index_slice.size());
+    //     index_mr->length = final_index_slice.size();
+    //     physical_meta->remote_dataindex_mrs[0] = index_mr;
+    // }
+
+    // // --- 5. 直接挂载 CN 传来的精准 Filter Block (免除 MN 的 Hash 计算) ---
+    // if (physical_filter_slice.size() > 0) {
+    //     ibv_mr* filter_mr = new ibv_mr();
+    //     rdma_mg->Allocate_Local_RDMA_Slot(*filter_mr, FilterChunk); 
+    //     memcpy(filter_mr->addr, physical_filter_slice.data(), physical_filter_slice.size());
+    //     filter_mr->length = physical_filter_slice.size();
+    //     physical_meta->remote_filter_mrs[0] = filter_mr;
+    // }
+
+    // // --- 6. 补全其他属性，宣告物理表正式诞生 ---
+    // physical_meta->num_entries = virtual_meta->num_entries;
+    // physical_meta->level = virtual_meta->level;
+    // physical_meta->table_type = virtual_meta->table_type;
+    // physical_meta->creator_node_id = virtual_meta->creator_node_id;
+    // physical_meta->shard_target_node_id = virtual_meta->shard_target_node_id;
+    // physical_meta->is_virtual = false; // 取消虚拟标记
+    // physical_meta->rdma_mg = rdma_mg;
+
+    // return Status::OK();
+  }
+
+  void Memory_Node_Keeper::data_alignment_handler(void* arg) {
+    RDMA_Request* request = ((Arg_for_handler*) arg)->request;
+    std::string client_ip = ((Arg_for_handler*) arg)->client_ip;
+    uint8_t target_node_id = ((Arg_for_handler*) arg)->target_node_id;
+    
+    void* remote_prt = request->buffer;           // CN 用于接收 MR 凭证的 Buffer
+    uint32_t remote_rkey = request->rkey;
+    void* remote_large_prt = request->buffer_large; // CN 装载拷贝任务 Payload 的 Buffer
+    uint32_t remote_large_rkey = request->rkey_large;
+    unsigned int imm_num = request->imm_num;
+    uint32_t payload_size = request->content.sstCompact.buffer_size;
+
+    ibv_mr send_mr = {};
+    ibv_mr large_recv_mr = {};
+    
+    // send_mr 用于发送流式凭证，large_recv_mr 用于接收 CN 发来的超大 Payload
+    rdma_mg->Allocate_Local_RDMA_Slot(send_mr, Message); 
+    rdma_mg->Allocate_Local_RDMA_Slot(large_recv_mr, FlushBuffer); 
+    
+    // 安全校验：防止 CN 发来的 Payload 超出 FlushBuffer 的物理极限
+    if (payload_size > large_recv_mr.length) {
+        std::cerr << "❌ [MN] 严重错误：Payload (" << payload_size 
+                  << " bytes) 超过了 FlushBuffer 最大容量!" << std::endl;
+        std::abort();
+    }
+
+    // ---------------------------------------------------------
+    // 🚚 第一步：RDMA Read 拉取拷贝任务 Payload
+    // ---------------------------------------------------------
+    ibv_mr remote_mr = {};
+    remote_mr.addr = remote_large_prt;
+    remote_mr.rkey = remote_large_rkey;
+
+    // 魔法探针字节设置
+    volatile char* polling_byte = (char*)large_recv_mr.addr + payload_size - 1;
+    memset((void*)polling_byte, 0, 1);
+    asm volatile ("sfence\n" : : );
+    asm volatile ("lfence\n" : : );
+    asm volatile ("mfence\n" : : );
+
+    rdma_mg->RDMA_Read(&remote_mr, &large_recv_mr, payload_size, client_ip, 0, 0, target_node_id);
+
+    // 轮询等待 RDMA Read 完成
+    size_t counter = 0;
+    while (*(unsigned char*)polling_byte == 0){
+      _mm_clflush((void*)polling_byte);
+      asm volatile ("sfence\n" : : );
+      asm volatile ("lfence\n" : : );
+      asm volatile ("mfence\n" : : );
+      if (counter == 10000){
+        std::fprintf(stderr, "Polling Data Alignment payload...\r");
+        std::fflush(stderr);
+        counter = 0;
+      }
+      counter++;
+    }
+
+    // ---------------------------------------------------------
+    // 🚀 第二步：流式解析、物理拷贝与序列化返回协议
+    // ---------------------------------------------------------
+    char* ptr = (char*)large_recv_mr.addr;
+    char* end_ptr = ptr + payload_size - 1; // 减去 1 字节的 polling_byte
+
+    // 🌟 准备流式写入 send_mr
+    char* ret_ptr = (char*)send_mr.addr;
+    char* ret_end = ret_ptr + send_mr.length;
+    uint32_t return_payload_size = 0;
+
+    // 获取底层单次分配的物理边界（8MB）
+    uint32_t chunk_capacity = rdma_mg->name_to_chunksize.at(FlushBuffer); 
+
+    while (ptr < end_ptr) {
+      // 1. 解析头部
+      SplitTaskHeader* header = (SplitTaskHeader*)ptr;
+      ptr += sizeof(SplitTaskHeader);
+
+      // 2. 解析旧数据的物理拷贝图纸
+      CopyRegion* regions = (CopyRegion*)ptr;
+      ptr += header->num_regions * sizeof(CopyRegion);
+
+      // 3. 定位 Index 和 Filter 纯净数据
+      char* index_data = ptr;
+      ptr += header->index_block_size;
+      char* filter_data = ptr;
+      ptr += header->filter_block_size;
+
+      // 🌟 4. 动态流式处理 Data 块 (跨界自动切分)
+      std::vector<ibv_mr*> table_data_mrs;
+      ibv_mr* current_data_mr = nullptr;
+      uint32_t current_offset = 0;
+
+      for (uint32_t i = 0; i < header->num_regions; ++i) {
+          if (current_data_mr == nullptr) {
+              current_data_mr = new ibv_mr();
+              rdma_mg->Allocate_Local_RDMA_Slot(*current_data_mr, FlushBuffer);
+              current_offset = 0;
+          }
+
+          // 如果加上这块碎片会溢出，立刻封口并申请新槽位
+          if (current_offset + regions[i].size > chunk_capacity) {
+              current_data_mr->length = current_offset;
+              table_data_mrs.push_back(current_data_mr);
+
+              current_data_mr = new ibv_mr();
+              rdma_mg->Allocate_Local_RDMA_Slot(*current_data_mr, FlushBuffer);
+              current_offset = 0;
+          }
+
+          // 物理拷贝到当前槽位
+          memcpy((char*)current_data_mr->addr + current_offset, (void*)regions[i].source_addr, regions[i].size);
+          current_offset += regions[i].size;
+      }
+      
+      // 收尾：将最后一个数据槽位封口装入
+      if (current_data_mr != nullptr) {
+          current_data_mr->length = current_offset;
+          table_data_mrs.push_back(current_data_mr);
+      }
+
+      // 🌟 5. 分配并拷贝 Index 内存 (带 5 字节 Trailer)
+      ibv_mr* new_index_mr = new ibv_mr();
+      rdma_mg->Allocate_Local_RDMA_Slot(*new_index_mr, FlushBuffer);
+      new_index_mr->length = header->index_block_size;
+      if (header->index_block_size > 0) {
+          memcpy(new_index_mr->addr, index_data, header->index_block_size);
+      }
+
+      // 🌟 6. 分配并拷贝 Filter 内存 (带 5 字节 Trailer)
+      ibv_mr* new_filter_mr = nullptr;
+      if (header->filter_block_size > 0) {
+          new_filter_mr = new ibv_mr();
+          rdma_mg->Allocate_Local_RDMA_Slot(*new_filter_mr, FilterChunk);
+          new_filter_mr->length = header->filter_block_size;
+          memcpy(new_filter_mr->addr, filter_data, header->filter_block_size);
+      }
+
+      // -----------------------------------------------------------------
+      // 🌟 组装返回的流式协议：Header + N 个 Data ChunkMRInfo
+      // -----------------------------------------------------------------
+      size_t needed_space = sizeof(AlignedTableReturnHeader) + table_data_mrs.size() * sizeof(ChunkMRInfo);
+      if (ret_ptr + needed_space > ret_end) {
+          std::cerr << "❌ [MN] 严重错误：返回 Payload 超过了 Message 槽位大小!" << std::endl;
+          std::abort();
+      }
+
+      // 写入流式 Header
+      AlignedTableReturnHeader* ret_header = (AlignedTableReturnHeader*)ret_ptr;
+      ret_header->file_num = header->new_file_num;
+      
+      // 🌟 提取全局 rkey (前提：FlushBuffer 与 FilterChunk 在同一个底层 MR 域)
+      // ret_header->rkey = new_index_mr->rkey; 
+      
+      // 🌟 1. 赋予 Index 专属 rkey
+      ret_header->index_mr.addr = (uint64_t)new_index_mr->addr;
+      ret_header->index_mr.size = new_index_mr->length;
+      ret_header->index_mr.rkey = new_index_mr->rkey; 
+
+      // 🌟 2. 赋予 Filter 专属 rkey
+      if (new_filter_mr) {
+          ret_header->filter_mr.addr = (uint64_t)new_filter_mr->addr;
+          ret_header->filter_mr.size = new_filter_mr->length;
+          ret_header->filter_mr.rkey = new_filter_mr->rkey; 
+      } else {
+          ret_header->filter_mr.size = 0; // 标记为空
+          ret_header->filter_mr.rkey = 0;
+      }
+      
+      ret_header->num_data_mrs = table_data_mrs.size();
+      
+      ret_ptr += sizeof(AlignedTableReturnHeader);
+      return_payload_size += sizeof(AlignedTableReturnHeader);
+
+      // 🌟 3. 紧接着流式写入所有 Data 碎片，带上各自专属的 rkey
+      for (auto mr : table_data_mrs) {
+          ChunkMRInfo* data_chunk = (ChunkMRInfo*)ret_ptr;
+          data_chunk->addr = (uint64_t)mr->addr;
+          data_chunk->size = mr->length;
+          data_chunk->rkey = mr->rkey; 
+          
+          ret_ptr += sizeof(ChunkMRInfo);
+          return_payload_size += sizeof(ChunkMRInfo);
+      }
+    }
+
+    // ---------------------------------------------------------
+    // 🏁 第三步：将凭证流写回 CN，并发送 Immediate 唤醒
+    // ---------------------------------------------------------
+    assert(return_payload_size <= send_mr.length);
+    
+    rdma_mg->RDMA_Write_Imme(remote_prt, remote_rkey,
+                             &send_mr, return_payload_size, client_ip,
+                             IBV_SEND_SIGNALED, 1, imm_num, target_node_id);
+
+    // 资源打扫
+    rdma_mg->Deallocate_Local_RDMA_Slot(send_mr.addr, Message);
+    rdma_mg->Deallocate_Local_RDMA_Slot(large_recv_mr.addr, FlushBuffer); 
+
+    delete request;
+    delete (Arg_for_handler*) arg;
+  }
+
   void Memory_Node_Keeper::sst_compaction_handler(void* arg) {
     RDMA_Request* request = ((Arg_for_handler*) arg)->request;
     std::string client_ip = ((Arg_for_handler*) arg)->client_ip;
@@ -2396,7 +2774,7 @@ int Memory_Node_Keeper::server_sock_connect(const char* servername, int port) {
       std::fflush(stderr);
     }
     *opts = *static_cast<Options*>(edit_recv_mr.addr);
-    opts->ShardInfo = nullptr;
+    opts->StringShardInfo = nullptr;
     opts->env = nullptr;
     opts->filter_policy = new InternalFilterPolicy(NewBloomFilterPolicy(opts->bloom_bits));
     opts->comparator = &internal_comparator_;
@@ -2514,5 +2892,4 @@ int Memory_Node_Keeper::server_sock_connect(const char* servername, int port) {
   }
 
   }
-
 

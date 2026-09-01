@@ -79,7 +79,9 @@ Version::~Version() {
   prev_->next_ = next_;
   next_->prev_ = prev_;
   vset_->version_set_list.unlock();
-
+  for (auto* ptr : run_groups_cache_) {
+    delete ptr;
+  }
   DEBUG("version garbage collected.\n");
   // Drop references to files
 //#ifndef NDEBUG
@@ -168,7 +170,14 @@ bool SomeFileOverlapsRange(const InternalKeyComparator& icmp,
   return !BeforeFile(ucmp, largest_user_key, files[index]);
 }
 
+// zqy
 
+static Iterator* GetIndexIterator(
+    void* arg, const ReadOptions& options,
+    std::shared_ptr<RemoteMemTableMetaData> remote_table) {
+  TableCache* cache = reinterpret_cast<TableCache*>(arg);
+    return cache->NewIndexIterator(options, remote_table);
+}
 
 static Iterator* GetFileIterator(
     void* arg, const ReadOptions& options,
@@ -230,21 +239,66 @@ Iterator* Version::NewConcatenatingIterator(const ReadOptions& options,
 //    : subversion(sub_version) {}
 void Version::AddIterators(const ReadOptions& options,
                            std::vector<Iterator*>* iters) {
-  // Merge all level zero files together since they may overlap
-  for (size_t i = 0; i < levels_[0].size(); i++) {
-    iters->push_back(vset_->table_cache_->NewIterator(
-        options, levels_[0][i]));
-  }
+  // 🌟 [Checkpoint A]: 进入函数，确认核心组件状态
 
-  // For levels > 0, we can use a concatenating iterator that sequentially
-  // walks through the non-overlapping files in the level, opening them
-  // lazily.
-  for (int level = 1; level < config::kNumLevels; level++) {
-    if (!levels_[level].empty()) {
+  int tiering_max_level = vset_->options_->tiering_max_level;
+
+  for (int level = 0; level < config::kNumLevels; level++) {
+    if (levels_[level].empty()) continue;
+
+    // -----------------------------------------------------------------
+    // 🚀 TIERING 模式 (L0/L1 等重叠层)
+    // -----------------------------------------------------------------
+    if (level <= tiering_max_level) {
+      if (!tiering_runs_[level].empty()) {
+        // printf("DEBUG [B]: Level %d using TieringRuns, runs_count=%zu\n", level, tiering_runs_[level].size());
+        
+        for (const auto& run : tiering_runs_[level]) {
+          if (run.is_indep) {
+            // 情况 A：独立文件 (sub_level_id == 0)，依然每个文件独立归并
+            for (const auto& f : run.files) {
+              if (f == nullptr) continue;
+              iters->push_back(vset_->table_cache_->NewIterator(options, f));
+            }
+          } else {
+            // 情况 B：成体系的 Run，内部非重叠，使用高效串联迭代器
+            // printf("DEBUG [C]: Creating RunIterator for level %d, sub_level files=%zu\n", level, run.files.size());
+            iters->push_back(NewConcatenatingIteratorForRun(options, level, run));
+          }
+        }
+      } else {
+        // 兜底逻辑：如果 InitTieringRuns 没调，则退回原始重叠扫描
+        for (const auto& f : levels_[level]) {
+          iters->push_back(vset_->table_cache_->NewIterator(options, f));
+        }
+      }
+    }
+    // -----------------------------------------------------------------
+    // 🐌 LEVELING 模式 (标准非重叠层)
+    // -----------------------------------------------------------------
+    else {
+      // printf("DEBUG [D]: Level %d using LevelingIterator\n", level);
       iters->push_back(NewConcatenatingIterator(options, level));
     }
   }
 }
+
+Iterator* Version::NewConcatenatingIteratorForRun(const ReadOptions& options,
+                                                  int level,
+                                                  const RunGroup& run) const {
+
+  if (run.files.empty()) {
+      printf("🚨 WARNING: Creating iterator for EMPTY run!\n");
+  }
+
+  auto* result = NewTwoLevelFileIterator(
+      new LevelFileNumIterator(vset_->icmp_, &run.files), 
+      &GetFileIterator, vset_->table_cache_, options);
+
+  if (result == nullptr) printf("🚨 ERROR: TwoLevelIterator created NULL\n");
+  return result;
+}
+
 //#ifdef BYTEADDRESSABLE
 //void Version::AddSEQIterators(const ReadOptions& options,
 //                           std::vector<Iterator*>* iters) {
@@ -269,102 +323,343 @@ static bool NewestFirst(std::shared_ptr<RemoteMemTableMetaData> a, std::shared_p
   return a->number > b->number;
 }
 
+void Version::InitTieringRuns(int tiering_max_level, const InternalKeyComparator& icmp) {
+  for (int level = 0; level <= tiering_max_level && level < config::kNumLevels; level++) {
+    tiering_runs_[level].clear();
+    if (levels_[level].empty()) continue;
+
+    std::unordered_map<uint64_t, RunGroup> run_map;
+    RunGroup indep_group;
+    indep_group.is_indep = true;
+    indep_group.max_file_number = 0;
+
+    // 分类文件
+    for (const auto& f : levels_[level]) {
+      if (f->sub_level_id == 0) {
+        indep_group.files.push_back(f);
+        if (f->number > indep_group.max_file_number) indep_group.max_file_number = f->number;
+      } else {
+        auto& grp = run_map[f->sub_level_id];
+        grp.is_indep = false;
+        grp.files.push_back(f);
+        if (f->number > grp.max_file_number) grp.max_file_number = f->number;
+      }
+    }
+
+    if (!indep_group.files.empty()) {
+      tiering_runs_[level].push_back(indep_group);
+    }
+    
+    // 固化 Run 家族并严格按照 smallest key 排序（为二分查找做准备）
+    for (auto& pair : run_map) {
+      std::sort(pair.second.files.begin(), pair.second.files.end(), 
+                [&icmp](const std::shared_ptr<RemoteMemTableMetaData>& a, 
+                        const std::shared_ptr<RemoteMemTableMetaData>& b) {
+                  return icmp.Compare(a->smallest, b->smallest) < 0;
+                });
+      tiering_runs_[level].push_back(std::move(pair.second));
+    }
+
+    // 将所有家族按最高 file_number 降序排列（保证读请求先查到新数据）
+    std::sort(tiering_runs_[level].begin(), tiering_runs_[level].end(), 
+              [](const RunGroup& a, const RunGroup& b) {
+                return a.max_file_number > b.max_file_number;
+              });
+  }
+}
 
 void Version::ForEachOverlapping(Slice user_key, Slice internal_key, void* arg,
                                  bool (*func)(void*, int,
                                               std::shared_ptr<RemoteMemTableMetaData>)) {
   const Comparator* ucmp = vset_->icmp_.user_comparator();
+  int tiering_max_level = vset_->options_->tiering_max_level;
 
-  // Search level-0 in order from newest to oldest.
-  std::vector<std::shared_ptr<RemoteMemTableMetaData>> tmp;
-  tmp.reserve(levels_[0].size());
-  for (uint32_t i = 0; i < levels_[0].size(); i++) {
-    std::shared_ptr<RemoteMemTableMetaData> f = levels_[0][i];
-    if (ucmp->Compare(user_key, f->smallest.user_key()) >= 0 &&
-        ucmp->Compare(user_key, f->largest.user_key()) <= 0) {
-      tmp.push_back(f);
-    }
-  }
-  if (!tmp.empty()) {
-    std::sort(tmp.begin(), tmp.end(), NewestFirst);
-    for (uint32_t i = 0; i < tmp.size(); i++) {
-      if (!(*func)(arg, 0, tmp[i])) {
-        return;
-      }
-    }
-  }
+  // 🕒 1. 定义统计数据
+  uint64_t search_ns[config::kNumLevels] = {0};
+  uint64_t func_ns[config::kNumLevels] = {0};
+  int func_calls[config::kNumLevels] = {0}; 
+  auto t_global_start = std::chrono::high_resolution_clock::now();
 
-  // Search other levels.
-  for (int level = 1; level < config::kNumLevels; level++) {
-    size_t num_files = levels_[level].size();
-    if (num_files == 0) continue;
-
-    // Binary search to find earliest index whose largest key >= internal_key.
-    uint32_t index = FindFile(vset_->icmp_, levels_[level], internal_key);
-    if (index < num_files) {
-      std::shared_ptr<RemoteMemTableMetaData> f = levels_[level][index];
-      if (ucmp->Compare(user_key, f->smallest.user_key()) < 0) {
-        // All of "f" is past any data for user_key
-      } else {
-//        async();
-//
-//        IF(RMDA ->TRY_POLL()){
-//
-//        }
-        if (!(*func)(arg, level, f)) {
-//          printf("Found in the SSTables\n");
-          return;
+  // 🚨 2. 定义 RAII 哨兵：函数退出时自动打印“读放大”分析报告
+  struct TailCatcher {
+    decltype(t_global_start) start_time;
+    uint64_t* s_ns;
+    uint64_t* f_ns;
+    int* f_calls;
+    ~TailCatcher() {
+      auto end_time = std::chrono::high_resolution_clock::now();
+      auto total = std::chrono::duration_cast<std::chrono::nanoseconds>(end_time - start_time).count();
+      
+      if (total > 100000000) { 
+        printf("🚨 [Version::Get TAIL] Total: %lu ns\n", total);
+        for (int i = 0; i < config::kNumLevels; i++) {
+          if (f_calls[i] > 0 || s_ns[i] > 1000000) { 
+            printf("   -> Level %d: FilesChecked: %d | MetaSearch: %lu ns | Total_I/O: %lu ns\n", 
+                   i, f_calls[i], s_ns[i], f_ns[i]);
+          }
         }
       }
     }
-  }
-}
+  } catcher{t_global_start, search_ns, func_ns, func_calls};
 
-//TODO(chuqing): rename for another call in ReadRecordSample
-void Version::ForEachOverlappingAsync(Slice user_key, Slice internal_key, void* arg,
-                          bool (*ioissue)(void*, int, std::shared_ptr<RemoteMemTableMetaData>), 
-                          bool (*callback)(void*, int, std::shared_ptr<RemoteMemTableMetaData>)) {
-  const Comparator* ucmp = vset_->icmp_.user_comparator();
+  // =================================================================
 
-  // Search level-0 in order from newest to oldest.
-  std::vector<std::shared_ptr<RemoteMemTableMetaData>> tmp;
-  tmp.reserve(levels_[0].size());
-  for (uint32_t i = 0; i < levels_[0].size(); i++) {
-    std::shared_ptr<RemoteMemTableMetaData> f = levels_[0][i];
-    if (ucmp->Compare(user_key, f->smallest.user_key()) >= 0 &&
-        ucmp->Compare(user_key, f->largest.user_key()) <= 0) {
-      tmp.push_back(f);
-    }
-  }
-  if (!tmp.empty()) {
-    std::sort(tmp.begin(), tmp.end(), NewestFirst);
-    for (uint32_t i = 0; i < tmp.size(); i++) {
-      if (!(*ioissue)(arg, 0, tmp[i])) {
-        return;
-      }
-    }
-  }
-
-  // Search other levels.
-  for (int level = 1; level < config::kNumLevels; level++) {
+  for (int level = 0; level < config::kNumLevels; level++) {
     size_t num_files = levels_[level].size();
     if (num_files == 0) continue;
 
-    // Binary search to find earliest index whose largest key >= internal_key.
-    uint32_t index = FindFile(vset_->icmp_, levels_[level], internal_key);
-    if (index < num_files) {
-      std::shared_ptr<RemoteMemTableMetaData> f = levels_[level][index];
-      if (ucmp->Compare(user_key, f->smallest.user_key()) < 0) {
-        // All of "f" is past any data for user_key
-      } else {
+    auto t_search_start = std::chrono::high_resolution_clock::now();
+
+    // -----------------------------------------------------------------
+    // 👑 专属 L0 模式：无视家族，全局重叠扫描
+    // -----------------------------------------------------------------
+    if (level == 0) {
+      std::vector<const std::shared_ptr<RemoteMemTableMetaData>*> tmp;
+      tmp.reserve(num_files); 
+      
+      // 1. 捞出所有 Range 重叠的文件
+      for (const auto& f : levels_[0]) {
+        if (ucmp->Compare(user_key, f->smallest.user_key()) >= 0 &&
+            ucmp->Compare(user_key, f->largest.user_key()) <= 0) {
+          tmp.push_back(&f);
+        }
+      }
+
+      if (!tmp.empty()) {
+        // 2. 严格按文件编号(时间)从新到旧排序
+        std::sort(tmp.begin(), tmp.end(), 
+                  [](const std::shared_ptr<RemoteMemTableMetaData>* a, 
+                     const std::shared_ptr<RemoteMemTableMetaData>* b) {
+                    return (*a)->number > (*b)->number;
+                  });
+
+        // 3. 依次执行查询
+        for (const auto* f_ptr : tmp) {
+          auto t_before_func = std::chrono::high_resolution_clock::now();
+          search_ns[level] += std::chrono::duration_cast<std::chrono::nanoseconds>(t_before_func - t_search_start).count();
+
+          func_calls[level]++;
+          bool go_on = (*func)(arg, level, *f_ptr);
+
+          auto t_after_func = std::chrono::high_resolution_clock::now();
+          func_ns[level] += std::chrono::duration_cast<std::chrono::nanoseconds>(t_after_func - t_before_func).count();
+          t_search_start = t_after_func; 
+          
+          if (!go_on) return; 
+        }
+      }
+    } 
+    // -----------------------------------------------------------------
+    // 🚀 TIERING 模式查找 (L1 到 tiering_max_level)
+    // -----------------------------------------------------------------
+    else if (level <= tiering_max_level) {
+      for (const auto& grp : tiering_runs_[level]) {
+        if (grp.is_indep) {
+          std::vector<const std::shared_ptr<RemoteMemTableMetaData>*> tmp;
+          tmp.reserve(grp.files.size()); 
+          for (const auto& f : grp.files) {
+            if (ucmp->Compare(user_key, f->smallest.user_key()) >= 0 &&
+                ucmp->Compare(user_key, f->largest.user_key()) <= 0) {
+              tmp.push_back(&f);
+            }
+          }
+
+          if (!tmp.empty()) {
+            std::sort(tmp.begin(), tmp.end(), 
+                      [](const std::shared_ptr<RemoteMemTableMetaData>* a, 
+                         const std::shared_ptr<RemoteMemTableMetaData>* b) {
+                        return (*a)->number > (*b)->number;
+                      });
+
+            for (const auto* f_ptr : tmp) {
+              auto t_before_func = std::chrono::high_resolution_clock::now();
+              search_ns[level] += std::chrono::duration_cast<std::chrono::nanoseconds>(t_before_func - t_search_start).count();
+
+              func_calls[level]++;
+              bool go_on = (*func)(arg, level, *f_ptr);
+
+              auto t_after_func = std::chrono::high_resolution_clock::now();
+              func_ns[level] += std::chrono::duration_cast<std::chrono::nanoseconds>(t_after_func - t_before_func).count();
+              t_search_start = t_after_func; 
+              
+              if (!go_on) return; 
+            }
+          }
+        } else {
+          // Tiering 下的有序 Run
+          uint32_t index = FindFile(vset_->icmp_, grp.files, internal_key);
+          if (index < grp.files.size()) {
+            std::shared_ptr<RemoteMemTableMetaData> f = grp.files[index];
+            if (ucmp->Compare(user_key, f->smallest.user_key()) >= 0) {
+              auto t_before_func = std::chrono::high_resolution_clock::now();
+              search_ns[level] += std::chrono::duration_cast<std::chrono::nanoseconds>(t_before_func - t_search_start).count();
+
+              func_calls[level]++;
+              bool go_on = (*func)(arg, level, f);
+
+              auto t_after_func = std::chrono::high_resolution_clock::now();
+              func_ns[level] += std::chrono::duration_cast<std::chrono::nanoseconds>(t_after_func - t_before_func).count();
+              t_search_start = t_after_func;
+
+              if (!go_on) return; 
+            }
+          }
+        }
+      }
+    } 
+    // -----------------------------------------------------------------
+    // 🐌 LEVELING 模式查找 (L2, L3 等)
+    // -----------------------------------------------------------------
+    else {
+      uint32_t index = FindFile(vset_->icmp_, levels_[level], internal_key);
+      if (index < num_files) {
+        std::shared_ptr<RemoteMemTableMetaData> f = levels_[level][index];
+        if (ucmp->Compare(user_key, f->smallest.user_key()) >= 0) {
+          auto t_before_func = std::chrono::high_resolution_clock::now();
+          search_ns[level] += std::chrono::duration_cast<std::chrono::nanoseconds>(t_before_func - t_search_start).count();
+
+          func_calls[level]++;
+          bool go_on = (*func)(arg, level, f);
+
+          auto t_after_func = std::chrono::high_resolution_clock::now();
+          func_ns[level] += std::chrono::duration_cast<std::chrono::nanoseconds>(t_after_func - t_before_func).count();
+          t_search_start = t_after_func;
+
+          if (!go_on) return;
+        }
+      }
+    }
+    
+    // 累加这一层最后的搜索残余时间
+    auto t_level_end = std::chrono::high_resolution_clock::now();
+    search_ns[level] += std::chrono::duration_cast<std::chrono::nanoseconds>(t_level_end - t_search_start).count();
+  }
+}
+// void Version::ForEachOverlapping(Slice user_key, Slice internal_key, void* arg,
+//                                  bool (*func)(void*, int,
+//                                               std::shared_ptr<RemoteMemTableMetaData>)) {
+//   const Comparator* ucmp = vset_->icmp_.user_comparator();
+//   int tiering_max_level = vset_->options_->tiering_max_level;
+
+//   for (int level = 0; level < config::kNumLevels; level++) {
+//     size_t num_files = levels_[level].size();
+//     if (num_files == 0) continue;
+
+//     // -----------------------------------------------------------------
+//     // 🚀 极速 TIERING 模式查找：零分配 (Zero Allocation) + 光速二分
+//     // -----------------------------------------------------------------
+//     if (level <= tiering_max_level) {
+      
+//       // 直接遍历我们在 Finalize 阶段预先建好的、排好序的 tiering_runs_
+//       for (const auto& grp : tiering_runs_[level]) {
+        
+//         if (grp.is_indep) {
+//           // 独立文件（互相重叠）：使用极小的栈上临时数组收集命中文件
+//           std::vector<std::shared_ptr<RemoteMemTableMetaData>> tmp;
+//           // 通常独立文件不会太多，reserve 一下避免多次扩容
+//           tmp.reserve(grp.files.size()); 
+//           for (const auto& f : grp.files) {
+//             if (ucmp->Compare(user_key, f->smallest.user_key()) >= 0 &&
+//                 ucmp->Compare(user_key, f->largest.user_key()) <= 0) {
+//               tmp.push_back(f);
+//             }
+//           }
+//           if (!tmp.empty()) {
+//             std::sort(tmp.begin(), tmp.end(), NewestFirst);
+//             for (const auto& f : tmp) {
+//               if (!(*func)(arg, level, f)) return;
+//             }
+//           }
+//         } else {
+//           // 🚀 Run 家族：直接调用原生的 FindFile 进行 $O(\log N)$ 二分查找！
+//           uint32_t index = FindFile(vset_->icmp_, grp.files, internal_key);
+//           if (index < grp.files.size()) {
+//             std::shared_ptr<RemoteMemTableMetaData> f = grp.files[index];
+//             if (ucmp->Compare(user_key, f->smallest.user_key()) < 0) {
+//               // Not found in this specific Run
+//             } else {
+//               // 命中了！
+//               if (!(*func)(arg, level, f)) return;
+//             }
+//           }
+//         }
+//       }
+//     } 
+//     // -----------------------------------------------------------------
+//     // 🐌 LEVELING 模式查找：保持不变
+//     // -----------------------------------------------------------------
+//     else {
+//       uint32_t index = FindFile(vset_->icmp_, levels_[level], internal_key);
+//       if (index < num_files) {
+//         std::shared_ptr<RemoteMemTableMetaData> f = levels_[level][index];
+//         if (ucmp->Compare(user_key, f->smallest.user_key()) < 0) {
+//           // Not found
+//         } else {
+//           if (!(*func)(arg, level, f)) return;
+//         }
+//       }
+//     }
+//   }
+// }
+
+//TODO(chuqing): rename for another call in ReadRecordSample
+void Version::ForEachOverlappingAsync(Slice user_key, Slice internal_key, void* arg,
+                                      bool (*ioissue)(void*, int, std::shared_ptr<RemoteMemTableMetaData>), 
+                                      bool (*callback)(void*, int, std::shared_ptr<RemoteMemTableMetaData>)) {
+  const Comparator* ucmp = vset_->icmp_.user_comparator();
+  
+  // 🌟 获取全局的最大 Tiering 层级
+  int tiering_max_level = vset_->options_->tiering_max_level;
+
+  // 统一遍历所有的层级
+  for (int level = 0; level < config::kNumLevels; level++) {
+    size_t num_files = levels_[level].size();
+    if (num_files == 0) continue;
+
+    // -----------------------------------------------------------------
+    // 🚀 TIERING 模式：允许重叠，全部抓取并按时间倒序（NewestFirst）发起 I/O
+    // -----------------------------------------------------------------
+    if (level <= tiering_max_level) {
+      std::vector<std::shared_ptr<RemoteMemTableMetaData>> tmp;
+      tmp.reserve(num_files);
+      
+      for (uint32_t i = 0; i < num_files; i++) {
+        std::shared_ptr<RemoteMemTableMetaData> f = levels_[level][i];
+        if (ucmp->Compare(user_key, f->smallest.user_key()) >= 0 &&
+            ucmp->Compare(user_key, f->largest.user_key()) <= 0) {
+          tmp.push_back(f);
+        }
+      }
+      
+      if (!tmp.empty()) {
+        std::sort(tmp.begin(), tmp.end(), NewestFirst);
+        for (uint32_t i = 0; i < tmp.size(); i++) {
+          if (!(*ioissue)(arg, level, tmp[i])) {
+            return; // ioissue 返回 false，立即停止后续请求
+          }
+        }
+      }
+    } 
+    // -----------------------------------------------------------------
+    // 🐌 LEVELING 模式：严格不重叠，光速二分查找后发起单次 I/O
+    // -----------------------------------------------------------------
+    else {
+      // Binary search to find earliest index whose largest key >= internal_key.
+      uint32_t index = FindFile(vset_->icmp_, levels_[level], internal_key);
+      if (index < num_files) {
+        std::shared_ptr<RemoteMemTableMetaData> f = levels_[level][index];
+        if (ucmp->Compare(user_key, f->smallest.user_key()) < 0) {
+          // All of "f" is past any data for user_key (没命中)
+        } else {
 //        async();
 //
 //        IF(RMDA ->TRY_POLL()){
 //
 //        }
-        if (!(*ioissue)(arg, level, f)) {
+          if (!(*ioissue)(arg, level, f)) {
 //          printf("Found in the SSTables\n");
-          return;
+            return;
+          }
         }
       }
     }
@@ -597,10 +892,13 @@ bool Version::GetOverlappingInputs(int level, const InternalKey* begin,
     user_end = end->user_key();
   }
   const Comparator* user_cmp = vset_->icmp_.user_comparator();
+  // std::cout << "begin: " << user_begin.ToString() << " end: " << user_end.ToString() << std::endl;
+  // std::cout << "level: " << level << " size: " << levels_[level].size() << std::endl;
   for (size_t i = 0; i < levels_[level].size();) {
     std::shared_ptr<RemoteMemTableMetaData> f = levels_[level][i++];
     const Slice file_start = f->smallest.user_key();
     const Slice file_limit = f->largest.user_key();
+    // std::cout << "file_start: " << file_start.ToString() << " file_limit: " << file_limit.ToString() << std::endl;
     if (begin != nullptr && user_cmp->Compare(file_limit, user_begin) < 0) {
       // "f" is completely before specified range; skip it
     } else if (end != nullptr && user_cmp->Compare(file_start, user_end) > 0) {
@@ -1337,66 +1635,94 @@ void VersionSet::MarkFileNumberUsed(uint64_t number) {
 }
 
 void VersionSet::Finalize(Version* v) {
-  // Precomputed best level for next compaction
-//  int best_level = -1;
-//  double best_score = -1;
+  // 提前获取我们配置的 tiering 最大层数
+  int tiering_max_level = options_->tiering_max_level;
+
+  // 🌟 核心：在 Version 刚生成、准备投入使用前，立刻预计算好 Tiering 的内存布局！
+  v->InitTieringRuns(tiering_max_level, icmp_);
 
   for (int level = 0; level < config::kNumLevels - 1; level++) {
-    double score;
-    if (level == 0) {
-      // We treat level-0 specially by bounding the number of files
-      // instead of number of bytes for two reasons:
-      //
-      // (1) With larger write-buffer sizes, it is nice not to do too
-      // many level-0 compactions.
-      //
-      // (2) The files in level-0 are merged on every read and
-      // therefore we wish to avoid too many files when the individual
-      // file size is small (perhaps because of a small write-buffer
-      // setting, or very high compression ratios, or lots of
-      // overwrites/deletions).
-      score = (v->levels_[level].size() - v->in_progress[level].size())/
-              static_cast<double>(config::kL0_CompactionTrigger);
-      assert(score>=0);
-//      if (score > 2)
-//        score = 2;
+    double score = 0.0;
+    
+    // -----------------------------------------------------------------
+    // 🚀 TIERING 模式：按“独立文件数 + 家族(Run)数量” 打分！
+    // -----------------------------------------------------------------
+    if (level <= tiering_max_level) {
+      
+      std::set<uint64_t> total_runs;
+      int total_indep_files = 0;
+      
+      // 1. 统计这一层所有的 Run 数量和独立文件数
+      for (const auto& f : v->levels_[level]) {
+        if (f->sub_level_id == 0) {
+          total_indep_files++;
+        } else {
+          total_runs.insert(f->sub_level_id);
+        }
+      }
+
+      std::set<uint64_t> prog_runs;
+      int prog_indep_files = 0;
+      
+      // 2. 统计正在后台合并 (in_progress) 的 Run 数量
+      for (const auto& f : v->in_progress[level]) {
+        if (f->sub_level_id == 0) {
+          prog_indep_files++;
+        } else {
+          prog_runs.insert(f->sub_level_id);
+        }
+      }
+
+      // 3. 计算真正“闲置且堆积”的 Run 数量
+      int active_runs = (total_runs.size() + total_indep_files) - 
+                        (prog_runs.size() + prog_indep_files);
+                        
+      // 防御性编程：防止多线程状态不同步导致出现负数
+      if (active_runs < 0) active_runs = 0;
+
+      // 🌟 用闲置的 Run 数量除以触发阈值 (比如 4)，凑齐 4 个 Run 就触发降维合并！
+      score = static_cast<double>(active_runs) / config::kL0_CompactionTrigger;
+
+      assert(score >= 0);
       v->compaction_level_[level] = level;
       v->compaction_score_[level] = score;
 
-    } else {
+    } 
+    // -----------------------------------------------------------------
+    // 🐌 LEVELING 模式：严格按“物理容量（Bytes）”打分！
+    // -----------------------------------------------------------------
+    else {
       // Compute the ratio of current size to size limit.
       const uint64_t level_bytes = TotalFileSize(v->levels_[level]) - TotalFileSize(v->in_progress[level]);
-      score =
-          static_cast<double>(level_bytes) / MaxBytesForLevel(options_, level);
-      assert(score>=0);
+      score = static_cast<double>(level_bytes) / MaxBytesForLevel(options_, level);
+      
+      assert(score >= 0);
       v->compaction_level_[level] = level;
       v->compaction_score_[level] = score;
     }
-
-//    if (score > best_score) {
-//      best_level = level;
-//      best_score = score;
-//    }
   }
-  //sort the compaction level and compaction score.
+
+  // -----------------------------------------------------------------
+  // 将 compaction_score_ 从大到小排序，优先处理得分最高（最急需合并）的层
+  // -----------------------------------------------------------------
   for (int i = 0; i < config::kNumLevels - 2; i++) {
     for (int j = i + 1; j < config::kNumLevels - 1; j++) {
       if (v->compaction_score_[i] < v->compaction_score_[j]) {
         double score = v->compaction_score_[i];
         int level = v->compaction_level_[i];
+        
         v->compaction_score_[i] = v->compaction_score_[j];
         v->compaction_level_[i] = v->compaction_level_[j];
+        
         v->compaction_score_[j] = score;
         v->compaction_level_[j] = level;
       }
     }
   }
-  if (v->levels_[0].size() == 0){
+
+  if (v->levels_[0].size() == 0) {
     DEBUG("level 0 file equals 0 marker\n");
   }
-
-//  v->compaction_level_ = best_level;
-//  v->compaction_score_ = best_score;
 }
 
 Status VersionSet::WriteSnapshot(log::Writer* log) {
@@ -1594,6 +1920,98 @@ Iterator* VersionSet::MakeInputIterator(Compaction* c) {
   delete[] list;
   return result;
 }
+
+Iterator* VersionSet::MakeIndexIterator(Compaction* c) {
+  ReadOptions options;
+  options.verify_checksums = options_->paranoid_checks;
+  options.fill_cache = false;
+
+  // 🌟 从全局 Options 中获取 Tiering 的最高层级限制
+  int tiering_max_level = options_->tiering_max_level;
+  
+  auto is_tiering = [tiering_max_level](int level) {
+      return level <= tiering_max_level;
+  };
+
+  // 🌟 抛弃裸数组，直接使用 std::vector 管理迭代器指针，省去计算 space 的烦恼
+  std::vector<Iterator*> list;
+
+  // 🌟 遍历参与 Compaction 的两个输入层
+  for (int which = 0; which < 2; which++) {
+    if (c->inputs_[which].empty()) continue;
+
+    int current_level = c->level() + which; // which=0 是本层，which=1 是下一层
+      
+    if (is_tiering(current_level)) {
+      // -----------------------------------------------------------------
+      // 🚀 TIERING 模式：识别家族钢印，实施迭代器降维打击！
+      // -----------------------------------------------------------------
+      std::map<uint64_t, std::vector<std::shared_ptr<RemoteMemTableMetaData>>, std::greater<uint64_t>> run_groups;
+      std::vector<std::shared_ptr<RemoteMemTableMetaData>> independent_files;
+
+      for (const auto& f : c->inputs_[which]) {
+        if (f->sub_level_id == 0) {
+          independent_files.push_back(f);
+        } else {
+          run_groups[f->sub_level_id].push_back(f);
+        }
+      }
+
+      // 1. 处理没有家族的独立老文件：每个文件建立一个独立的 IndexIterator
+      for (const auto& f : independent_files) {
+        list.push_back(table_cache_->NewIndexIterator(options, f));
+      }
+
+      // 2. 处理成组的 Sorted Run（高能降维区）
+      for (auto& kv : run_groups) {
+        auto& run_files = kv.second;
+        
+        if (run_files.size() == 1) {
+          // 家族只有 1 个表，退化为普通独立迭代器
+          list.push_back(table_cache_->NewIndexIterator(options, run_files[0]));
+        } else {
+          // 🌟 同组文件必定互不重叠，先确保它们内部按 smallest key 升序排列
+          std::sort(run_files.begin(), run_files.end(),
+                    [this](const std::shared_ptr<RemoteMemTableMetaData>& a, 
+                           const std::shared_ptr<RemoteMemTableMetaData>& b) {
+                      return icmp_.Compare(a->smallest, b->smallest) < 0;
+                    });
+
+          // 动态分配在堆上，让底层的 LevelFileNumIterator 能够安全引用
+          auto safe_run_files = new std::vector<std::shared_ptr<RemoteMemTableMetaData>>(run_files);
+          
+          // 💡 将堆内存托管给本次 Compaction 对象，防止内存泄漏！
+          c->RegisterRunGroupCache(safe_run_files);
+
+          // 核心魔法：原本产生 N 个迭代器，现在串联成仅仅 1 个！
+          list.push_back(NewTwoLevelFileIterator(
+              new Version::LevelFileNumIterator(icmp_, safe_run_files),
+              &GetIndexIterator, table_cache_, options));
+        }
+      }
+    } else {
+      // -----------------------------------------------------------------
+      // 🐌 LEVELING 模式：文件严格不重叠，直接把整层串联成 1 个迭代器
+      // -----------------------------------------------------------------
+      list.push_back(NewTwoLevelFileIterator(
+          new Version::LevelFileNumIterator(icmp_, &c->inputs_[which]),
+          &GetIndexIterator, table_cache_, options));
+    }
+  }
+
+  // 防御性编程：如果没有合法的迭代器，返回空的归并迭代器
+  if (list.empty()) {
+    return NewMergingIterator(&icmp_, nullptr, 0); 
+  }
+  
+  // 🌟 交给底层的归并迭代器，让它通过比较器(icmp_)把所有键进行全局排序
+  // 注意：NewMergingIterator 内部会接管 list.data() 里的迭代器，但并不会 delete 掉你的 vector 本身，
+  // 所以 vector 离开作用域自动销毁是完全安全的。
+  Iterator* result = NewMergingIterator(&icmp_, list.data(), list.size());
+  
+  return result;
+}
+
 Iterator* VersionSet::MakeInputIteratorMemoryServer(Compaction* c) {
   ReadOptions options;
   options.verify_checksums = options_->paranoid_checks;
@@ -1699,62 +2117,85 @@ Iterator* VersionSet::MakeInputIteratorMemoryServer(Compaction* c) {
 //  return sst->UnderCompaction;
 //}
 // TODO: Implement the file picking up for those file who exceed their peeking limit.
-bool VersionSet::PickFileToCompact(int level, Compaction* c,
-                                   Version* current_snap) {
+bool VersionSet::PickFileToCompact(int level, Compaction* c, Version* current_snap) {
   assert(c->inputs_[0].empty());
   assert(c->inputs_[1].empty());
-  if (level==0){
-    // if there is pending compaction, skip level 0
-    if (current_snap->in_progress[level].size()>0){
-//      assert(current_->levels_[level][0]->UnderCompaction);
+
+  int tiering_max_level = options_->tiering_max_level;
+
+  if (level <= tiering_max_level) {
+    if (current_snap->in_progress[level].size() > 0) {
+      // printf("🚫 [PICKER] Rejected Level %d because in_progress is not empty!\n", level);
       return false;
     }
-    //Directly pickup all the pending table in level 0
+
+    // 检查本层文件是否被 DataAlignment 锁住
+    for (const auto& f : current_snap->levels_[level]) {
+      if (f->UnderCompaction) {
+        return false; 
+      }
+    }
+
     c->inputs_[0] = current_snap->levels_[level];
-    InternalKey smallest, largest;
-    GetRange(c->inputs_[0], &smallest, &largest);
-    // Note that the next call will discard the file we placed in
-    // c->inputs_[0] earlier and replace it with an overlapping set
-    // which will include the picked file.
-    assert(!c->inputs_[0].empty());
-    if(current_snap->GetOverlappingInputs(level+1, &smallest, &largest, &c->inputs_[1])){
-      //Mark all the files as undercompaction
+    if (c->inputs_[0].empty()) return false;
+
+    if (level + 1 <= tiering_max_level) {
+      // 🔥 黄金路径：全 Tiering 重叠
       for (auto iter : c->inputs_[0]) {
         iter->UnderCompaction = true;
       }
-      current_snap->in_progress[level].insert(current_snap->in_progress[level].end(),
-                                          c->inputs_[0].begin(), c->inputs_[0].end());
-      for (auto iter : c->inputs_[1]) {
-        iter->UnderCompaction = true;
+      current_snap->in_progress[level].insert(
+          current_snap->in_progress[level].end(),
+          c->inputs_[0].begin(), c->inputs_[0].end());
+      
+      return true;
+
+    } else {
+      // 🛡️ 边界防御：去下一层 (Leveling) 拉取重叠文件
+      InternalKey smallest, largest;
+      GetRange(c->inputs_[0], &smallest, &largest);
+      
+      if (current_snap->GetOverlappingInputs(level + 1, &smallest, &largest, &c->inputs_[1])) {
+        
+        // 🌟 核心防御补丁：检查从目标层拉上来的文件，是不是正在被目标的 DataAlignment 或其他任务锁定！
+        for (const auto& f : c->inputs_[1]) {
+            if (f->UnderCompaction) {
+                // 如果目标层有冲突，立刻释放双手，放弃本次挑选！
+                c->inputs_[0].clear();
+                c->inputs_[1].clear();
+                return false;
+            }
+        }
+
+        for (auto iter : c->inputs_[0]) { iter->UnderCompaction = true; }
+        current_snap->in_progress[level].insert(current_snap->in_progress[level].end(),
+                                                c->inputs_[0].begin(), c->inputs_[0].end());
+        
+        for (auto iter : c->inputs_[1]) { iter->UnderCompaction = true; }
+        current_snap->in_progress[level+1].insert(current_snap->in_progress[level+1].end(),
+                                                  c->inputs_[1].begin(), c->inputs_[1].end());
+        return true;
+      } else {
+        c->inputs_[0].clear();
+        c->inputs_[1].clear();
+        return false;
       }
-      current_snap->in_progress[level+1].insert(current_snap->in_progress[level+1].end(),
-                                           c->inputs_[1].begin(), c->inputs_[1].end());
-//      return true;
-    }else{
-      // clear the input for this level and return.
-      c->inputs_[0].clear();
-      c->inputs_[1].clear();
-//      return false;
     }
-  }else {
+  } 
+  else {
+    // 🐌 LEVELING 模式：传统的一对多归并
     size_t current_level_size = current_snap->levels_[level].size();
     size_t random_index = std::rand() % current_level_size;
     InternalKey smallest, largest;
     auto user_cmp = icmp_.user_comparator();
     int counter = 0;
     while (1) {
-      std::shared_ptr<RemoteMemTableMetaData> f =
-          current_snap->levels_[level][random_index];
+      std::shared_ptr<RemoteMemTableMetaData> f = current_snap->levels_[level][random_index];
 
       if (!f->UnderCompaction) {
-        // if this file is not under compaction, insert it to the input list.
         c->inputs_[0].push_back(f);
         if (random_index != current_level_size - 1){
           std::shared_ptr<RemoteMemTableMetaData> next_f = current_snap->levels_[level][random_index + 1];
-          // need to check whether next file share the same key with this file, if yes
-          // we have to add the next file. because the upper level can not have newer update
-          // than lower level
-          //TOTHink: Is the file sequence in vector sorted by the largest / smallest key?
           assert(user_cmp->Compare(next_f->largest.user_key(), f->largest.user_key()) > 0);
           if(user_cmp->Compare(next_f->smallest.user_key(), f->largest.user_key()) == 0){
             c->inputs_[0].push_back(next_f);
@@ -1762,145 +2203,89 @@ bool VersionSet::PickFileToCompact(int level, Compaction* c,
         }
 
         GetRange(c->inputs_[0], &smallest, &largest);
-        // find file for level n+1
-        if(current_snap->GetOverlappingInputs(level + 1, &smallest, &largest,
-                                       &c->inputs_[1])){
-          //Mark all the files as undercompaction
-          for (auto iter : c->inputs_[0]) {
-            iter->UnderCompaction = true;
+        if(current_snap->GetOverlappingInputs(level + 1, &smallest, &largest, &c->inputs_[1])){
+          
+          // 🌟 同样的防御补丁：保护 Leveling 内部的跨层合并
+          bool safe_to_compact = true;
+          for (const auto& target_f : c->inputs_[1]) {
+              if (target_f->UnderCompaction) {
+                  safe_to_compact = false;
+                  break;
+              }
           }
-          current_snap->in_progress[level].insert(current_snap->in_progress[level].end(),
-                                              c->inputs_[0].begin(), c->inputs_[0].end());
-          for (auto iter : c->inputs_[1]) {
-            iter->UnderCompaction = true;
+
+          if (safe_to_compact) {
+              for (auto iter : c->inputs_[0]) iter->UnderCompaction = true;
+              current_snap->in_progress[level].insert(current_snap->in_progress[level].end(),
+                                                      c->inputs_[0].begin(), c->inputs_[0].end());
+              for (auto iter : c->inputs_[1]) iter->UnderCompaction = true;
+              current_snap->in_progress[level+1].insert(current_snap->in_progress[level+1].end(),
+                                                        c->inputs_[1].begin(), c->inputs_[1].end());
+              break;
+          } else {
+              c->inputs_[0].clear();
+              c->inputs_[1].clear();
+              // 可以选择 continue 尝试下一个，或者直接 break
           }
-          current_snap->in_progress[level+1].insert(current_snap->in_progress[level+1].end(),
-                                                c->inputs_[1].begin(), c->inputs_[1].end());
-          break;
-        }else{
-          // if level n+1 under compaction clear the files
+        } else {
           c->inputs_[0].clear();
           c->inputs_[1].clear();
         }
       } else {
-        // Optional: if this file is under compaction then empty the input vector.
-        if (!c->inputs_[0].empty()) {
-          c->inputs_[0].clear();
-
-        }
-        if (!c->inputs_[0].empty()) {
-          c->inputs_[0].clear();
-
-        }
+        if (!c->inputs_[0].empty()) { c->inputs_[0].clear(); }
       }
-      // Tothink: here we do not check the size of the inputs[0], we will avoid
-      //  creating small files during the compaction.
-//      if (c->FirstLevelSize() < options_->max_file_size){
-//        InternalKey smallest, largest;
-//        GetRange(c->inputs_[0], &smallest, &largest);
-//        if(current_->GetOverlappingInputs(0, &smallest, &largest, &c->inputs_[0]))
-//          break;
-//        else{
-//          c->inputs_[0].clear();
-//        }
-//      }
-      random_index =
-          random_index + 1 < current_level_size ? random_index + 1 : 0;
+      
+      random_index = random_index + 1 < current_level_size ? random_index + 1 : 0;
       if (++counter == current_level_size) break;
     }
   }
 
   return !c->inputs_[0].empty();
-
 }
 Compaction* VersionSet::PickCompaction(std::mutex* sv_mtx_within_function) {
+  Compaction* c = nullptr;
 
-  Compaction* c;
-  int level = 0;
-  double level_score = 0;
-  bool skipped_l0_to_base = false;
-  c = new Compaction(options_, level);
   std::unique_lock<std::mutex> lck(*sv_mtx_within_function);
   Version* current_snap = current_.load();
-  // We prefer compactions triggered by too much data in a level over
-  // the compactions triggered by seeks.
-  //TODO: may be we can create a verion for current_, and only use a read lock
-  // when fetch the current from the list.
-  // TOTHINK: Is this unique locak necessary here, will this have impact over the read performance?
 
+  // 🌟 智能 Fallback 轮询机制
   for (int i = 0; i < config::kNumLevels - 1; i++) {
-    level = current_snap->CompactionLevel(i);
-    level_score = current_snap->CompactionScore(i);
-    c->SetLevel(level);
-    if (level_score >= 1){
+    int level = current_snap->CompactionLevel(i);
+    double level_score = current_snap->CompactionScore(i);
 
-      if (skipped_l0_to_base && level == 1) {
-        // If L0->L1 compaction is pending, don't schedule further
-        // compaction from base level. Otherwise L0->base_level compaction
-        // may starve.
-        // Chuqing:level 0 满了，level1正在工作。。。。？给level 0更高的priority
-        continue;
+    if (level_score >= 1.0) {
+      
+      // 🛡️ 终极防线：直接检查全局层级锁！
+      if (level_is_locked_[level].load(std::memory_order_acquire)) {
+          continue; // 该层已被 DataAlignment 或另一个 IndexMerge 锁定，智能降级！
       }
+
+      c = new Compaction(options_, level);
       if (PickFileToCompact(level, c, current_snap)) {
-        assert(c->level() == level && level < 10);
-#ifndef NDEBUG
-        for (auto iter : c->inputs_[0]) {
-          assert(std::find(current_snap->levels_[level].begin(), current_snap->levels_[level].end(), iter)
-                 !=current_snap-> levels_[level].end());
-        }
-#endif
+          
+        // 🔒 挑中后立刻上锁！绝不让第二个线程碰！
+        level_is_locked_[level].store(true, std::memory_order_release);
         break;
-      }else{
-        if (level == 0){
-          skipped_l0_to_base = true;
-          //TODO: schedule a intralevel compaction like rocks db.
-        }
+        
+      } else {
+        delete c;
+        c = nullptr;
       }
-    }else{
-      // Compaction scores are sorted in descending order, no further scores
-      // will be >= 1.
-      break;
+    } else {
+      break; 
     }
   }
-  if (!c->inputs_[0].empty()) {
+
+  if (c != nullptr) {
     c->input_version_ = current_snap;
     c->input_version_->Ref(2);
-    //Recalculate the scores so that next time pick from a different level.
-    Finalize(current_snap);
-//    if (c->inputs_[1].size() == 1){
-//      printf("mark here, first level file number is %lu\n", c->inputs_[1][0]->number);
-//    }
+    // Finalize(current_snap);
+    // printf("🎯 [PICKER] Success! Level %d, Score: %f, Files: %lu\n", 
+    //        c->level(), current_snap->CompactionScore(c->level()), c->inputs_[0].size());
     return c;
-  }else{
-    delete c;
+  } else {
     return nullptr;
   }
-  //TODO: enable the file seek time compaciton in the future.
-//  if (current_->file_to_compact_ != nullptr) {
-//    level = current_->file_to_compact_level_;
-//    c->SetLevel(level);
-//    assert(c->inputs_[0].empty()&& c->inputs_[1].empty());
-//    c->inputs_[0].push_back(current_->file_to_compact_);
-//  } else {
-//    return nullptr;
-//  }
-
-
-
-//  // Files in level 0 may overlap each other, so pick up all overlapping ones
-//  if (level == 0) {
-//    InternalKey smallest, largest;
-//    GetRange(c->inputs_[0], &smallest, &largest);
-//    // Note that the next call will discard the file we placed in
-//    // c->inputs_[0] earlier and replace it with an overlapping set
-//    // which will include the picked file.
-//    current_->GetOverlappingInputs(0, &smallest, &largest, &c->inputs_[0]);
-//    assert(!c->inputs_[0].empty());
-//  }
-//
-//  SetupOtherInputs(c);
-
-
 }
 // Finds the largest key in a vector of files. Returns true if files it not
 // empty.
@@ -2103,6 +2488,11 @@ Compaction::Compaction(const Options* options)
 }
 Compaction::~Compaction() {
   //TODO: protect the unref by the versionset mtx
+  // 🌟 修复：遍历清理所有的 run_group 指针，释放被扣押的 shared_ptr！
+  for (auto* run_group_ptr : run_groups_cache_) {
+      delete run_group_ptr; 
+  }
+  run_groups_cache_.clear();
   if (input_version_ != nullptr) {
     input_version_->Unref(0);
     assert(false);
@@ -2237,63 +2627,61 @@ void Compaction::ReleaseInputs() {
   }
 }
 void Compaction::GenSubcompactionBoundaries() {
-  //TODO: make boundary a pair of small and largest key. Or we can add
-  // internal key to the boundary. so that we can directly search the (start, end]
-  // by search the key of the same userkey to the startdata, but has a higher sequence number
   std::vector<Slice>& bounds = boundaries_;
   std::vector<uint64_t>& sizes = sizes_;
-  //TODO: for the first time level 0 compaction, we do not have level 1 files, so
-  // we could use the data block index to find out the boundaries.
+  bounds.clear();
+  sizes.clear();
 
-//  //insert base level
-//  {
-//    auto level_inputs = inputs_[0];
-//    size_t num_files = level_inputs.size();
-//
-//    if (level() == 0) {
-//      // For level 0 add the starting and ending key of each file since the
-//      // files may have greatly differing key ranges (not range-partitioned)
-//      for (size_t i = 0; i < num_files; i++) {
-//        bounds.emplace_back(level_inputs[i]->smallest.Encode());
-//        bounds.emplace_back(level_inputs[i]->largest.Encode());
-//      }
-//    }else{
-//      bounds.emplace_back(level_inputs[0]->smallest.Encode());
-//      bounds.emplace_back(level_inputs[num_files - 1]->largest.Encode());
-//    }
-//  }
-  // insert output level
-  {
-    auto level_inputs = inputs_[1];
-    size_t num_files = level_inputs.size();
-    // For the last level include the starting keys of all files since
-    // the last level is the largest and probably has the widest key
-    // range. Since it's range partitioned, the ending key of one file
-    // and the starting key of the next are very close (or identical).
-    sizes.push_back(level_inputs[0]->file_size);
-    for (size_t i = 1; i < num_files; i++) {
-      // use user key as boundary, so that there will be no user key accross SSTables.
-      bounds.emplace_back(ExtractUserKey(level_inputs[i]->smallest.Encode()));
-      sizes.push_back(level_inputs[i]->file_size);
+  std::vector<Slice> candidate_bounds;
+  uint64_t total_size = 0;
+
+  // 🌟 1. 无视层级！收集所有参与合并的文件 (inputs_[0] 和 inputs_[1]) 的 smallest 和 largest
+  // 在 Tiering 下，由于文件大量重叠，收集所有边界能切出最均匀的网格！
+  for (int which = 0; which < 2; which++) {
+    for (size_t i = 0; i < inputs_[which].size(); i++) {
+      candidate_bounds.push_back(ExtractUserKey(inputs_[which][i]->smallest.Encode()));
+      candidate_bounds.push_back(ExtractUserKey(inputs_[which][i]->largest.Encode()));
+      total_size += inputs_[which][i]->file_size;
     }
   }
-//  const VersionSet* vset = input_version_->vset_;
-//  // Scan to find earliest grandparent file that contains key.
-//  const auto* usr_comparator = vset->icmp_.user_comparator();
-//  // sort and remove duplicated boundaries.
-//  std::sort(bounds.begin(), bounds.end(),
-//            [usr_comparator](const Slice& a, const Slice& b) -> bool {
-//              return usr_comparator->Compare(ExtractUserKey(a),
-//                                             ExtractUserKey(b)) < 0;
-//            });
-//  // Remove duplicated entries from bounds
-//  bounds.erase(
-//      std::unique(bounds.begin(), bounds.end(),
-//                  [usr_comparator](const Slice& a, const Slice& b) -> bool {
-//                    return usr_comparator->Compare(ExtractUserKey(a),
-//                                                   ExtractUserKey(b)) == 0;
-//                  }),
-//      bounds.end());
+
+  if (candidate_bounds.empty()) {
+    sizes.push_back(total_size);
+    return;
+  }
+
+  // 🌟 2. 排序并去重 (这就是你之前注释掉的极品代码！)
+  const VersionSet* vset = input_version_->vset_;
+  const auto* usr_comparator = vset->icmp_.user_comparator();
+
+  std::sort(candidate_bounds.begin(), candidate_bounds.end(),
+            [usr_comparator](const Slice& a, const Slice& b) -> bool {
+              return usr_comparator->Compare(a, b) < 0;
+            });
+
+  candidate_bounds.erase(
+      std::unique(candidate_bounds.begin(), candidate_bounds.end(),
+                  [usr_comparator](const Slice& a, const Slice& b) -> bool {
+                    return usr_comparator->Compare(a, b) == 0;
+                  }),
+      candidate_bounds.end());
+
+  // 🌟 3. 填入最终边界
+  // candidate_bounds[0] 是全局最小，candidate_bounds.back() 是全局最大
+  // 我们只需要内部的切割点，所以从 1 遍历到 size - 2
+  for (size_t i = 1; i < candidate_bounds.size() - 1; i++) {
+    bounds.push_back(candidate_bounds[i]);
+  }
+
+  // 🌟 4. 粗略均分 sizes_
+  // 在 Tiering 的重叠跨度下，精确计算每个 Range 的字节数极度耗时且没必要。
+  // 我们直接算出总大小，然后粗略均分给生成的 range，完美配合你外部的 options_.MaxSubcompaction 负载均衡！
+  size_t num_ranges = bounds.size() + 1;
+  uint64_t avg_size = total_size / num_ranges;
+  
+  for (size_t i = 0; i < num_ranges; i++) {
+    sizes.push_back(avg_size);
+  }
 }
 std::vector<Slice>* Compaction::GetBoundaries(){
   return &boundaries_;

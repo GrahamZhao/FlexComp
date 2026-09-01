@@ -31,7 +31,7 @@ struct TableBuilder_ComputeSide::Rep {
     ibv_mr* temp_filter_mr = new ibv_mr();
     //first create two buffer for each slot.
     rdma_mg->Allocate_Local_RDMA_Slot(*temp_data_mr, FlushBuffer);
-    rdma_mg->Allocate_Local_RDMA_Slot(*temp_index_mr, IndexChunk);
+    rdma_mg->Allocate_Local_RDMA_Slot(*temp_index_mr, FlushBuffer);
     rdma_mg->Allocate_Local_RDMA_Slot(*temp_filter_mr, FilterChunk);
     local_data_mr.push_back(temp_data_mr);
     local_index_mr.push_back(temp_index_mr);
@@ -41,7 +41,7 @@ struct TableBuilder_ComputeSide::Rep {
     temp_index_mr = new ibv_mr();
     temp_filter_mr = new ibv_mr();
     rdma_mg->Allocate_Local_RDMA_Slot(*temp_data_mr, FlushBuffer);
-    rdma_mg->Allocate_Local_RDMA_Slot(*temp_index_mr, IndexChunk);
+    rdma_mg->Allocate_Local_RDMA_Slot(*temp_index_mr, FlushBuffer);
     rdma_mg->Allocate_Local_RDMA_Slot(*temp_filter_mr, FilterChunk);
     local_data_mr.push_back(temp_data_mr);
     local_index_mr.push_back(temp_index_mr);
@@ -83,9 +83,9 @@ struct TableBuilder_ComputeSide::Rep {
   std::vector<ibv_mr*> local_index_mr;
   std::vector<ibv_mr*> local_filter_mr;
   //TODO: make the map offset -> ibv_mr*
-  std::map<uint32_t, ibv_mr*> remote_data_mrs;
-  std::map<uint32_t, ibv_mr*> remote_dataindex_mrs;
-  std::map<uint32_t, ibv_mr*> remote_filter_mrs;
+  std::map<uint64_t, ibv_mr*> remote_data_mrs;
+  std::map<uint64_t, ibv_mr*> remote_dataindex_mrs;
+  std::map<uint64_t, ibv_mr*> remote_filter_mrs;
   //  std::vector<size_t> remote_mr_real_length;
   uint64_t offset_last_flushed;
   uint64_t offset;
@@ -134,7 +134,7 @@ TableBuilder_ComputeSide::~TableBuilder_ComputeSide() {
     delete iter;
   }
   for(auto iter : rep_->local_index_mr){
-    if (!rdma_mg->Deallocate_Local_RDMA_Slot(iter->addr, IndexChunk)){
+    if (!rdma_mg->Deallocate_Local_RDMA_Slot(iter->addr, FlushBuffer)){
       fprintf(stderr, "Index chunk deallocation failed\n");
     }
     delete iter;
@@ -503,15 +503,21 @@ void TableBuilder_ComputeSide::FlushData(){
 //#endif
 //    r->remote_data_mrs.insert({r->remote_data_mrs.rbegin()->first+1, remote_mr});
 //  }
+  // zqy: 构造 64 位组合键
+  // 假设你的 file_num 存在 r->file_num (请根据实际变量名调整)
+  uint64_t file_num = 0; 
+  uint64_t packed_offset = (static_cast<uint64_t>(file_num) << 32) | 
+                           (static_cast<uint64_t>(r->offset) & 0xFFFFFFFF);
+
   if(r->remote_data_mrs.empty()){
-    r->remote_data_mrs.insert({r->offset, remote_mr});
+    r->remote_data_mrs.insert({packed_offset, remote_mr});
   }else{
 #ifndef NDEBUG
     for (auto iter : r->remote_data_mrs) {
       assert(remote_mr->addr != iter.second->addr);
     }
 #endif
-    r->remote_data_mrs.insert({r->offset, remote_mr});
+    r->remote_data_mrs.insert({packed_offset, remote_mr});
   }
 
   r->offset_last_flushed = r->offset;
@@ -537,11 +543,28 @@ void TableBuilder_ComputeSide::FlushDataIndex(size_t msg_size) {
   rdma_mg->RDMA_Write(remote_mr, r->local_index_mr[0], msg_size,
                       r->type_string_, IBV_SEND_SIGNALED, 0, 0);
   remote_mr->length = msg_size;
-  if(r->remote_dataindex_mrs.empty()){
-    r->remote_dataindex_mrs.insert({1, remote_mr});
-  }else{
-    r->remote_dataindex_mrs.insert({r->remote_dataindex_mrs.rbegin()->first+1, remote_mr});
+
+  // zqy: 构造 64 位组合键 (高 32 位为 file_num, 低 32 位为递增序号)
+  uint64_t file_num = 0;
+  // if(r->remote_dataindex_mrs.empty()){
+  //   r->remote_dataindex_mrs.insert({1, remote_mr});
+  // }else{
+  //   r->remote_dataindex_mrs.insert({r->remote_dataindex_mrs.rbegin()->first+1, remote_mr});
+  // }
+  uint32_t sequence_id = 1; // 默认第一个 Index Block 的序号为 1
+
+  if (!r->remote_dataindex_mrs.empty()) {
+    // 如果不是空的，取出最后一个元素的低 32 位（即上一个序号），然后 +1
+    uint32_t last_sequence_id = r->remote_dataindex_mrs.rbegin()->first & 0xFFFFFFFF;
+    sequence_id = last_sequence_id + 1;
   }
+
+  // 拼接得到 64 位的 packed_key
+  uint64_t packed_key = (static_cast<uint64_t>(file_num) << 32) | sequence_id;
+
+  // 插入到 Map 中
+  r->remote_dataindex_mrs.insert({packed_key, remote_mr});
+
   //TOFIX: the index may overflow and need to create a new index write buffer, otherwise
   // it would be overwrited.
 //  DEBUG_arg("Index block size is %zu", msg_size);
@@ -556,11 +579,22 @@ void TableBuilder_ComputeSide::FlushFilter(size_t& msg_size) {
   rdma_mg->RDMA_Write(remote_mr, r->local_filter_mr[0], msg_size,
                       r->type_string_, IBV_SEND_SIGNALED, 0, 0);
   remote_mr->length = msg_size;
-  if(r->remote_filter_mrs.empty()){
-    r->remote_filter_mrs.insert({1, remote_mr});
-  }else{
-    r->remote_filter_mrs.insert({r->remote_filter_mrs.rbegin()->first+1, remote_mr});
+  // zqy: 构造 64 位组合键 (高 32 位为 file_num, 低 32 位为递增序号)
+  // 假设你的 file_num 存在 r->file_num (请根据实际变量名调整)
+  uint64_t file_num = 0; 
+  uint32_t sequence_id = 1; // 默认第一个 Index Block 的序号为 1
+
+  if (!r->remote_dataindex_mrs.empty()) {
+    // 如果不是空的，取出最后一个元素的低 32 位（即上一个序号），然后 +1
+    uint32_t last_sequence_id = r->remote_dataindex_mrs.rbegin()->first & 0xFFFFFFFF;
+    sequence_id = last_sequence_id + 1;
   }
+
+  // 拼接得到 64 位的 packed_key
+  uint64_t packed_key = (static_cast<uint64_t>(file_num) << 32) | sequence_id;
+
+  // 插入到 Map 中
+  r->remote_dataindex_mrs.insert({packed_key, remote_mr});
   //TOFIX: the index may overflow and need to create a new index write buffer, otherwise
   // it would be overwrited.
   r->filter_block->Move_buffer(static_cast<char*>(r->local_filter_mr[0]->addr));
@@ -672,13 +706,13 @@ void TableBuilder_ComputeSide::Abandon() {
 uint64_t TableBuilder_ComputeSide::NumEntries() const { return rep_->num_entries; }
 
 uint64_t TableBuilder_ComputeSide::FileSize() const { return rep_->offset; }
-void TableBuilder_ComputeSide::get_datablocks_map(std::map<uint32_t, ibv_mr*>& map) {
+void TableBuilder_ComputeSide::get_datablocks_map(std::map<uint64_t, ibv_mr*>& map) {
   map = rep_->remote_data_mrs;
 }
-void TableBuilder_ComputeSide::get_dataindexblocks_map(std::map<uint32_t, ibv_mr*>& map) {
+void TableBuilder_ComputeSide::get_dataindexblocks_map(std::map<uint64_t, ibv_mr*>& map) {
   map = rep_->remote_dataindex_mrs;
 }
-void TableBuilder_ComputeSide::get_filter_map(std::map<uint32_t, ibv_mr*>& map) {
+void TableBuilder_ComputeSide::get_filter_map(std::map<uint64_t, ibv_mr*>& map) {
   map = rep_->remote_filter_mrs;
 }
 size_t TableBuilder_ComputeSide::get_numentries() {

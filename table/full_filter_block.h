@@ -33,6 +33,8 @@ enum FilterSide { Compute, Memory};
 class FullFilterBlockBuilder {
  public:
   explicit FullFilterBlockBuilder(ibv_mr* mr, int bloombits_per_key);
+  explicit FullFilterBlockBuilder(int bits_per_key);
+
   FullFilterBlockBuilder(const FullFilterBlockBuilder&) = delete;
   FullFilterBlockBuilder& operator=(const FullFilterBlockBuilder&) = delete;
 
@@ -40,7 +42,7 @@ class FullFilterBlockBuilder {
 //  size_t CurrentSizeEstimate();
   void AddKey(const Slice& key);
 //  void AddHash(uint32_t h, char* data, uint32_t num_lines, uint32_t total_bits);
-  void Finish();
+  Slice Finish();
   void Reset();
 //  void Flush();
   void Move_buffer(const char* p);
@@ -49,6 +51,7 @@ class FullFilterBlockBuilder {
   uint32_t CalculateSpace(const int num_entry, uint32_t* total_bits,
                           uint32_t* num_lines);
   Slice result;           // Filter data computed so far
+  std::string heap_buffer_;  // used only in heap mode
  private:
 //  void GenerateFilter();
 
@@ -75,7 +78,8 @@ class FullFilterBlockReader {
   // REQUIRES: "contents" and *policy must stay live while *this is live.
   FullFilterBlockReader(const Slice& contents,
                         std::shared_ptr<RDMA_Manager> rdma_mg, FilterSide side);
-  ~FullFilterBlockReader();
+  explicit FullFilterBlockReader(const Slice& contents, FilterSide side = Compute, bool owned = false);
+  virtual ~FullFilterBlockReader();
   bool KeyMayMatch(const Slice& key); // full filter.
  private:
 //  const FilterPolicy* policy_;
@@ -91,6 +95,9 @@ class FullFilterBlockReader {
 
   std::shared_ptr<RDMA_Manager> rdma_mg_;
   FilterSide filter_side;
+  bool is_virtual = false;
+  bool is_owned = false;
+  const char* base_ptr_;
 };
 
 }  // namespace TimberSaw

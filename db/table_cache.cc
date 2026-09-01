@@ -29,21 +29,49 @@ std::atomic<uint64_t> TableCache::cache_miss_block_fetch_time = 0;
 std::atomic<uint64_t> TableCache::cache_hit = 0;
 std::atomic<uint64_t> TableCache::cache_miss = 0;
 #endif
-union SSTable {
+struct SSTable {
 //  RandomAccessFile* file;
 //  std::weak_ptr<RemoteMemTableMetaData> remote_table;
-  Table* table_compute;
-  Table_Memory_Side* table_memory;
+  Table* table_compute = nullptr;
+  Table_Memory_Side* table_memory = nullptr;
+#ifdef DMTREE_MEMORY_USAGE
+  std::atomic<uint64_t>* entry_count = nullptr;
+  std::atomic<uint64_t>* local_bytes = nullptr;
+  uint64_t local_bytes_value = 0;
+#endif
 };
+
+#ifdef DMTREE_MEMORY_USAGE
+uint64_t EstimateTableCacheEntryBytes(const Table* table) {
+  return static_cast<uint64_t>(table->GetApproximateHeapUsage() +
+                               sizeof(SSTable) + sizeof(uint64_t));
+}
+#endif
 
 static void DeleteEntry_Compute(const Slice& key, void* value) {
   SSTable* tf = reinterpret_cast<SSTable*>(value);
+#ifdef DMTREE_MEMORY_USAGE
+  if (tf->entry_count != nullptr) {
+    tf->entry_count->fetch_sub(1, std::memory_order_relaxed);
+  }
+  if (tf->local_bytes != nullptr) {
+    tf->local_bytes->fetch_sub(tf->local_bytes_value, std::memory_order_relaxed);
+  }
+#endif
   delete tf->table_compute;
 //  delete tf->file;
   delete tf;
 }
 static void DeleteEntry_Memory(const Slice& key, void* value) {
   SSTable* tf = reinterpret_cast<SSTable*>(value);
+#ifdef DMTREE_MEMORY_USAGE
+  if (tf->entry_count != nullptr) {
+    tf->entry_count->fetch_sub(1, std::memory_order_relaxed);
+  }
+  if (tf->local_bytes != nullptr) {
+    tf->local_bytes->fetch_sub(tf->local_bytes_value, std::memory_order_relaxed);
+  }
+#endif
   delete tf->table_memory;
   //  delete tf->file;
   delete tf;
@@ -87,6 +115,141 @@ TableCache::~TableCache() {
 #endif
   printf("Total number of entries within the cache is %zu\n", cache_->TotalCharge());
   delete cache_;
+}
+
+Status TableCache::InsertVirtualTable(Table* table) {
+  // Ensure that the Rep object is valid.
+  if (!table) {
+    return Status::InvalidArgument("table or rep is null");
+  }
+  auto meta = table->rep->remote_table.lock();
+  if (!meta) {
+    return Status::InvalidArgument("remote_table metadata missing");
+  }
+
+  char key_buf[8];
+  EncodeFixed64(key_buf, meta->number);  // 确保小端/大端一致
+  Slice key(key_buf, sizeof(key_buf));
+
+  Cache::Handle* handle = cache_->Lookup(key);
+  if (handle) {
+      cache_->Release(handle); // 🌟 把借来的句柄还回去，防止老缓存锁死
+      delete table;            // 🌟 杀掉没用上的新表，防止新表泄露！
+      return Status::OK();
+  }
+
+  uint64_t hash_value = meta->number % 32;
+  std::lock_guard<std::mutex> lock(hash_mtx[hash_value]);
+
+  handle = cache_->Lookup(key);
+  if (handle) {
+      cache_->Release(handle); // 🌟 把借来的句柄还回去，防止老缓存锁死
+      delete table;            // 🌟 杀掉没用上的新表，防止新表泄露！
+      return Status::OK();
+  }
+
+  // Wrap in SSTable
+  SSTable* tf = new SSTable;
+  tf->table_compute = table;
+#ifdef DMTREE_MEMORY_USAGE
+  tf->entry_count = &entry_count_;
+  tf->local_bytes = &local_bytes_;
+  tf->local_bytes_value = EstimateTableCacheEntryBytes(table);
+#endif
+
+#if TABLE_STRATEGY == 2
+  size_t charge = table->GetIndexAndMetaSize();
+#else
+  size_t charge = 1;
+#endif
+
+  handle = cache_->Insert(key, tf, charge, &DeleteEntry_Compute);
+#ifdef DMTREE_MEMORY_USAGE
+  if (cache_->GetCapacity() > 0) {
+    entry_count_.fetch_add(1, std::memory_order_relaxed);
+    local_bytes_.fetch_add(tf->local_bytes_value, std::memory_order_relaxed);
+  }
+#endif
+
+  // 🌟 必须加上这一行！释放掉由 Insert 带来的额外引用计数，让 LRU 正常接管
+  cache_->Release(handle);
+
+  // 登记花名册
+  std::lock_guard<std::mutex> lck(roster_mtx_);
+  table_roster_.insert(meta->number);
+  return Status::OK();
+}
+
+Table* TableCache::GetTableAndHandle(const std::shared_ptr<RemoteMemTableMetaData>& meta, Cache::Handle** handle) {
+  Status s = FindTable(meta, handle);
+  if (s.ok() && *handle != nullptr) {
+    SSTable* tf = reinterpret_cast<SSTable*>(cache_->Value(*handle));
+    return tf->table_compute;
+  }
+  return nullptr;
+}
+
+void TableCache::ReleaseHandle(Cache::Handle* handle) {
+  if (handle != nullptr) {
+    cache_->Release(handle);
+  }
+}
+
+void TableCache::RetireObsoleteFile(uint64_t file_number) {
+  char buf[sizeof(file_number)];
+  EncodeFixed64(buf, file_number);
+  Slice key(buf, sizeof(buf));
+
+  Cache::Handle* handle = cache_->Lookup(key);
+  if (handle != nullptr) {
+#ifdef DMTREE_MEMORY_USAGE
+    SSTable* tf = reinterpret_cast<SSTable*>(cache_->Value(handle));
+    if (tf != nullptr) {
+      if (tf->entry_count != nullptr) {
+        tf->entry_count->fetch_sub(1, std::memory_order_relaxed);
+        tf->entry_count = nullptr;
+      }
+      if (tf->local_bytes != nullptr) {
+        tf->local_bytes->fetch_sub(tf->local_bytes_value,
+                                   std::memory_order_relaxed);
+        tf->local_bytes = nullptr;
+        tf->local_bytes_value = 0;
+      }
+    }
+#endif
+    cache_->Erase(key);
+    cache_->Release(handle);
+  }
+
+  std::lock_guard<std::mutex> lck(roster_mtx_);
+  table_roster_.erase(file_number);
+}
+
+void TableCache::PurgeObsoleteFiles(const std::set<uint64_t>& live_files) {
+    std::vector<uint64_t> death_row;
+
+    // 1. 对照生死簿，勾决死刑犯
+    {
+        std::lock_guard<std::mutex> lck(roster_mtx_);
+        for (uint64_t file_num : table_roster_) {
+            // 如果这个表不在 VersionSet 的存活名单里，说明它死透了！
+            if (live_files.find(file_num) == live_files.end()) {
+                death_row.push_back(file_num);
+            }
+        }
+        // 从花名册中除名
+        for (uint64_t dead_num : death_row) {
+            table_roster_.erase(dead_num);
+        }
+    }
+
+    // 2. 执行死刑（安全地逐个 Evict）
+    for (uint64_t dead_num : death_row) {
+        // 注意：如果你原来的 Evict 还需要 node_id，可以传进去（如果是存算分离可以存个 map 记录 node_id）
+        // 这一步会安全地释放 Index/Filter 内存，如果需要通知 Memory Node 回收 RDMA 内存，也在这里发 RPC。
+        Evict(dead_num, 0 /* 替换为你的 node_id */);
+        // std::cout << "🧹 [GC] Safely Reclaimed Dead Table: " << dead_num << std::endl;
+    }
 }
 
 Status TableCache::FindTable(
@@ -134,12 +297,23 @@ Status TableCache::FindTable(
         //      tf->file = file;
         //      tf->remote_table = Remote_memtable_meta;
         tf->table_compute = table;
+#ifdef DMTREE_MEMORY_USAGE
+        tf->entry_count = &entry_count_;
+        tf->local_bytes = &local_bytes_;
+        tf->local_bytes_value = EstimateTableCacheEntryBytes(table);
+#endif
         assert(table->rep != nullptr);
 #if TABLE_STRATEGY==2
         *handle = cache_->Insert(key, tf, table->GetIndexAndMetaSize(), &DeleteEntry_Compute);
 #else
         *handle = cache_->Insert(key, tf, 1, &DeleteEntry_Compute);
-
+        // std::cout << "Insert real table: " << Remote_memtable_meta->number <<std::endl;
+#endif
+#ifdef DMTREE_MEMORY_USAGE
+        if (cache_->GetCapacity() > 0) {
+          entry_count_.fetch_add(1, std::memory_order_relaxed);
+          local_bytes_.fetch_add(tf->local_bytes_value, std::memory_order_relaxed);
+        }
 #endif
       }
     }
@@ -197,6 +371,35 @@ Status TableCache::FindTable_MemorySide(
 
 
 }
+
+// zqy
+Iterator* TableCache::NewIndexIterator(
+    const ReadOptions& options,
+    const std::shared_ptr<RemoteMemTableMetaData>& remote_table, Table** tableptr) {
+  if (tableptr != nullptr) {
+    *tableptr = nullptr;
+  }
+
+  Cache::Handle* handle = nullptr;
+  Status s = FindTable(remote_table, &handle);
+  if (!s.ok()) {
+    return NewErrorIterator(s);
+  }
+
+  Table* table = reinterpret_cast<SSTable*>(cache_->Value(handle))->table_compute;
+//#ifndef BYTEADDRESSABLE
+  Iterator* result = table->NewIndexIterator(options);
+//#endif
+//#ifdef BYTEADDRESSABLE
+//  Iterator* result = table->NewSEQIterator(options);
+//#endif
+  result->RegisterCleanup(&UnrefEntry, cache_, handle);
+  if (tableptr != nullptr) {
+    *tableptr = table;
+  }
+  return result;
+}
+
 Iterator* TableCache::NewIterator(
     const ReadOptions& options,
     const std::shared_ptr<RemoteMemTableMetaData>& remote_table, Table** tableptr) {
@@ -281,24 +484,55 @@ Iterator* TableCache::NewIterator_MemorySide(
   }
   return result;
 }
+
 Status TableCache::Get(const ReadOptions& options,
                        std::shared_ptr<RemoteMemTableMetaData> f,
                        const Slice& k, void* arg,
                        void (*handle_result)(void*, const Slice&,
                                              const Slice&)) {
+  // 🕒 探针：记录整个 TableCache::Get 的总起点
+  // auto t_global_start = std::chrono::high_resolution_clock::now();
+
 #ifdef PROCESSANALYSIS
   auto start = std::chrono::high_resolution_clock::now();
 #endif
+
   Cache::Handle* handle = nullptr;
+  uint64_t internal_ns = 0;
+  uint64_t release_ns = 0;
+
+  // ---------------------------------------------------------
+  // 🔍 嫌疑人 A：FindTable (缓存踩踏区 / RDMA 风暴区 / 锁竞争区)
+  // ---------------------------------------------------------
+  // auto t_find_start = std::chrono::high_resolution_clock::now();
   //TODO: not let concurrent thread finding the same tale and inserting the same
   // index block to the table_cache
   Status s = FindTable(f, &handle);
+  // auto t_find_end = std::chrono::high_resolution_clock::now();
+
   if (s.ok()) {
     Table* t = reinterpret_cast<SSTable*>(cache_->Value(handle))->table_compute;
+
+    // ---------------------------------------------------------
+    // 🔍 嫌疑人 B：InternalGet (我们上一轮已证明它只花了几微秒)
+    // ---------------------------------------------------------
+    // auto t_internal_start = std::chrono::high_resolution_clock::now();
     s = t->InternalGet(options, k, arg, handle_result);
+    // auto t_internal_end = std::chrono::high_resolution_clock::now();
+    // internal_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(t_internal_end - t_internal_start).count();
+
+    // ---------------------------------------------------------
+    // 🔍 嫌疑人 C：Release (LRU 全局锁竞争)
+    // ---------------------------------------------------------
+    // auto t_release_start = std::chrono::high_resolution_clock::now();
     //if you want to bypass the lock in cache then commet the code below
     cache_->Release(handle);
+    // auto t_release_end = std::chrono::high_resolution_clock::now();
+    // release_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(t_release_end - t_release_start).count();
   }
+
+  // auto t_global_end = std::chrono::high_resolution_clock::now();
+
 #ifdef PROCESSANALYSIS
   auto stop = std::chrono::high_resolution_clock::now();
   auto duration = std::chrono::duration_cast<std::chrono::nanoseconds>(stop - start);
@@ -306,8 +540,47 @@ Status TableCache::Get(const ReadOptions& options,
   TableCache::GetTimeElapseSum.fetch_add(duration.count());
   TableCache::GetNum.fetch_add(1);
 #endif
+
+  // ---------------------------------------------------------
+  // 🚨 终极审判：超过 100ms 立刻出具尸检报告
+  // ---------------------------------------------------------
+  // auto total_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(t_global_end - t_global_start).count();
+  // if (total_ns > 10000000) {
+    //  uint64_t find_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(t_find_end - t_find_start).count();
+
+    //  printf("🚨 [TableCache::Get TAIL] Total: %lu ns | FindTable: %lu ns | InternalGet: %lu ns | Release: %lu ns | FileNum: %lu\n",
+    //         total_ns, find_ns, internal_ns, release_ns, f->number);
+  // }
+
   return s;
 }
+// Status TableCache::Get(const ReadOptions& options,
+//                        std::shared_ptr<RemoteMemTableMetaData> f,
+//                        const Slice& k, void* arg,
+//                        void (*handle_result)(void*, const Slice&,
+//                                              const Slice&)) {
+// #ifdef PROCESSANALYSIS
+//   auto start = std::chrono::high_resolution_clock::now();
+// #endif
+//   Cache::Handle* handle = nullptr;
+//   //TODO: not let concurrent thread finding the same tale and inserting the same
+//   // index block to the table_cache
+//   Status s = FindTable(f, &handle);
+//   if (s.ok()) {
+//     Table* t = reinterpret_cast<SSTable*>(cache_->Value(handle))->table_compute;
+//     s = t->InternalGet(options, k, arg, handle_result);
+//     //if you want to bypass the lock in cache then commet the code below
+//     cache_->Release(handle);
+//   }
+// #ifdef PROCESSANALYSIS
+//   auto stop = std::chrono::high_resolution_clock::now();
+//   auto duration = std::chrono::duration_cast<std::chrono::nanoseconds>(stop - start);
+// //    std::printf("Get from SSTables (not found) time elapse is %zu\n",  duration.count());
+//   TableCache::GetTimeElapseSum.fetch_add(duration.count());
+//   TableCache::GetNum.fetch_add(1);
+// #endif
+//   return s;
+// }
 
 void TableCache::Evict(uint64_t file_number, uint8_t creator_node_id) {
 //  char buf[sizeof(uint64_t) + sizeof(uint8_t)];

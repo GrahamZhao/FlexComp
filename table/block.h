@@ -32,12 +32,18 @@ class Block {
   // Initialize the block with the specified contents.
   explicit Block(const BlockContents& contents, BlockType type);
 
+  Block(const Slice& data, BlockType type, bool copy);
+
   Block(const Block&) = delete;
   Block& operator=(const Block&) = delete;
 
-  ~Block();
+  virtual ~Block();
 
   size_t size() const { return size_; }
+  const char* data() const { 
+    assert(owned_);
+    return data_; 
+  }
   Iterator* NewIterator(const Comparator* comparator);
 
   class Iter;
@@ -48,7 +54,7 @@ class Block {
   const char* data_;
   size_t size_;
   uint32_t restart_offset_;  // Offset in data_ of restart array
-  bool owned_;               // Block owns data_[]
+  bool owned_ = false;               // Block owns data_[]
   bool RDMA_Regiested;
   BlockType type_;
   std::shared_ptr<RDMA_Manager> rdma_mg_;
@@ -203,73 +209,82 @@ class Block::Iter : public Iterator {
   }
 
   void Seek(const Slice& target) override {
-    // Binary search in restart array to find the last restart point
-    // with a key < target
+    auto t0 = std::chrono::high_resolution_clock::now(); // 🚀 起点
+
     uint32_t left = 0;
     uint32_t right = num_restarts_ - 1;
     int current_key_compare = 0;
 
+    // ---------------------------------------------------------
+    // 🔍 检查点 A：初始位置判断
+    // ---------------------------------------------------------
     if (Valid()) {
-      // If we're already scanning, use the current position as a starting
-      // point. This is beneficial if the key we're seeking to is ahead of the
-      // current position.
       current_key_compare = Compare(key_.GetKey(), target);
       if (current_key_compare < 0) {
-        // key_ is smaller than target
         left = restart_index_;
       } else if (current_key_compare > 0) {
         right = restart_index_;
       } else {
-        // We're seeking to the key we're already at.
-        return;
+        return; 
       }
     }
+    auto t1 = std::chrono::high_resolution_clock::now();
 
+    // ---------------------------------------------------------
+    // 🔍 检查点 B：二分查找循环
+    // ---------------------------------------------------------
+    uint32_t binary_search_count = 0;
     while (left < right) {
+      binary_search_count++;
       uint32_t mid = (left + right + 1) / 2;
       uint32_t region_offset = GetRestartPoint(mid);
       uint32_t shared, non_shared, value_length;
       const char* key_ptr =
           DecodeEntry(data_ + region_offset, data_ + restarts_, &shared,
                       &non_shared, &value_length);
+      
       if (key_ptr == nullptr || (shared != 0)) {
-        //We disable the shared string for byte addressable SSTable.
         CorruptionError();
-#ifndef NDEBUG
-        printf("detect corruption block, when seeking some key, num of entries is %ld, num of restart is %u\n", num_entries, num_restarts_);
-#endif
         return;
       }
-      // just used non_shared becasue this is a new restart point shared is 0
+      
       Slice mid_key(key_ptr, non_shared);
       if (Compare(mid_key, target) < 0) {
-        // Key at "mid" is smaller than "target".  Therefore all
-        // blocks before "mid" are uninteresting.
         left = mid;
       } else {
-        // Key at "mid" is >= "target".  Therefore all blocks at or
-        // after "mid" are uninteresting.
         right = mid - 1;
       }
     }
+    auto t2 = std::chrono::high_resolution_clock::now();
 
-    // We might be able to use our current position within the restart block.
-    // This is true if we determined the key we desire is in the current block
-    // and is after than the current key.
-    assert(current_key_compare == 0 || Valid());
+    // ---------------------------------------------------------
+    // 🔍 检查点 C：状态重置与线性扫描 (已知 scan_count=1)
+    // ---------------------------------------------------------
     bool skip_seek = left == restart_index_ && current_key_compare < 0;
     if (!skip_seek) {
       SeekToRestartPoint(left);
     }
-    // Linear search (within restart block) for first key >= target
+
     while (true) {
-      if (!ParseNextKey()) {
-        return;
-      }
-      if (Compare(key_.GetKey(), target) >= 0) {
-        return;
-      }
+      if (!ParseNextKey()) break;
+      if (Compare(key_.GetKey(), target) >= 0) break;
     }
+    auto t3 = std::chrono::high_resolution_clock::now();
+
+    // ---------------------------------------------------------
+    // 📊 数据统计与输出
+    // ---------------------------------------------------------
+    // auto d_initial = std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
+    // auto d_binary  = std::chrono::duration_cast<std::chrono::nanoseconds>(t2 - t1).count();
+    // auto d_linear  = std::chrono::duration_cast<std::chrono::nanoseconds>(t3 - t2).count();
+
+    // if (d_initial + d_binary + d_linear > 1000000) { // 超过 1ms 报警
+    //     static std::atomic<uint64_t> log_cnt(0);
+    //     if (log_cnt.fetch_add(1) % 100 == 0) {
+    //         printf("🚨 [Seek Internal Detail] Total: %lu ns | Initial: %lu | Binary: %lu (loops:%u) | Linear: %lu\n",
+    //                d_initial + d_binary + d_linear, d_initial, d_binary, binary_search_count, d_linear);
+    //     }
+    // }
   }
 
   void SeekToFirst() override {

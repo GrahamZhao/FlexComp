@@ -83,9 +83,9 @@ struct TableBuilder_BAMS::Rep {
   ibv_mr* local_index_mr;
   ibv_mr* local_filter_mr;
   //TODO: make the map offset -> ibv_mr*
-  std::map<uint32_t, ibv_mr*> local_data_mrs;
-  std::map<uint32_t, ibv_mr*> local_dataindex_mrs;
-  std::map<uint32_t, ibv_mr*> local_filter_mrs;
+  std::map<uint64_t, ibv_mr*> local_data_mrs;
+  std::map<uint64_t, ibv_mr*> local_dataindex_mrs;
+  std::map<uint64_t, ibv_mr*> local_filter_mrs;
   //  std::vector<size_t> remote_mr_real_length;
   uint64_t offset_last_flushed;
 //  uint64_t offset_last_added;
@@ -535,13 +535,13 @@ void TableBuilder_BAMS::Abandon() {
 uint64_t TableBuilder_BAMS::NumEntries() const { return rep_->num_entries; }
 
 uint64_t TableBuilder_BAMS::FileSize() const { return rep_->offset; }
-void TableBuilder_BAMS::get_datablocks_map(std::map<uint32_t, ibv_mr*>& map) {
+void TableBuilder_BAMS::get_datablocks_map(std::map<uint64_t, ibv_mr*>& map) {
   map = rep_->local_data_mrs;
 }
-void TableBuilder_BAMS::get_dataindexblocks_map(std::map<uint32_t, ibv_mr*>& map) {
+void TableBuilder_BAMS::get_dataindexblocks_map(std::map<uint64_t, ibv_mr*>& map) {
   map = rep_->local_dataindex_mrs;
 }
-void TableBuilder_BAMS::get_filter_map(std::map<uint32_t, ibv_mr*>& map) {
+void TableBuilder_BAMS::get_filter_map(std::map<uint64_t, ibv_mr*>& map) {
   map = rep_->local_filter_mrs;
 }
 size_t TableBuilder_BAMS::get_numentries() {

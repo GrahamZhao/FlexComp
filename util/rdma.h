@@ -31,7 +31,7 @@
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
-
+#include <sys/mman.h>
 #include "port/port_posix.h"
 #include "util/Resource_Printer_Plan.h"
 #include "util/thread_local.h"
@@ -72,11 +72,21 @@
 #endif
 namespace TimberSaw {
 
+inline void* hugePageAlloc(size_t size) {
+
+	void* res = mmap(NULL, size, PROT_READ | PROT_WRITE,
+	                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB, -1, 0);
+	if(res == MAP_FAILED) {
+		printf("mmap failed!\n");
+	}
+
+	return res;
+}
 enum Chunk_type {Message=1, Version_edit=2, IndexChunk=3, IndexChunk_Small=4, FilterChunk=5, FlushBuffer=6, DataChunk=7, No_Use_Default_chunk=8};
 static const char * EnumStrings[] = { "NULL", "Message", "Version_edit",
       "IndexChunk", "IndexChunk_Small", "FilterChunk", "FlushBuffer", "Default", "No_Use_Default_chunk" };
 
-static char config_file_name[100] = "../connection_bigdata.conf";
+static char config_file_name[100] = "../connection.conf";
 
 struct config_t {
   const char* dev_name;    /* IB device name */
@@ -118,6 +128,7 @@ enum RDMA_Command_Type {
   create_qp_,
   create_mr_,
   near_data_compaction,
+  data_alignment,
   install_version_edit,
   SSTable_gc,
   version_unpin_,
@@ -146,6 +157,47 @@ struct sst_gc {
 struct CPU_Info{
   double cpu_util;
   int core_number;
+};
+
+#pragma pack(push, 1)
+struct VirtualTablePayload {
+    uint32_t index_block_size;
+    uint32_t filter_block_size;
+    uint32_t meta_data_size;
+    // 后面紧跟数据：Index | Filter | Meta
+};
+#pragma pack(pop)
+
+// remote memory copy unit (MN 收到后直接转成裸指针执行 memcpy)
+struct CopyRegion {
+  uint64_t source_addr; // MN 上的本地物理绝对地址
+  uint32_t size;        // 连续拷贝的字节长度
+};
+
+// single splited task 
+struct SplitTaskHeader {
+  uint32_t num_regions;      // 包含多少个连续拷贝块
+  uint32_t index_block_size; // 紧随其后的新 Index Block 大小
+  uint32_t filter_block_size;// 紧随其后的新 Filter Block 大小
+  uint64_t new_file_num;     // 分配给新 SSTable 的全局 File Number
+};
+
+// 🌟 极简的物理 Chunk 凭证 (只关心地址和大小)
+struct ChunkMRInfo {
+  uint64_t addr;
+  uint32_t size;
+  uint32_t rkey;
+};
+
+// 🌟 流式返回的头部协议
+struct AlignedTableReturnHeader {
+  uint64_t file_num;
+  // uint32_t rkey; // 🌟 核心：整个 SSTable 共享的全局 RKEY
+  
+  ChunkMRInfo index_mr;
+  ChunkMRInfo filter_mr; // 如果 size 为 0 表示没有 filter
+  
+  uint32_t num_data_mrs; // 告诉 CN 后面紧接着有多少个 Data Chunk
 };
 
 //TODO (ruihong): add the reply message address to avoid request&response conflict for the same queue pair.
@@ -239,23 +291,30 @@ class In_Use_Array {
   int allocate_memory_slot() {
     //maybe the conflict comes from here
     std::unique_lock<SpinMutex> lck(mtx);
-    if (free_list.empty())
-      return -1;  // Not find the empty memory chunk.
-    else{
-      int result = free_list.back();
-      free_list.pop_back();
-      return result;
+    if (free_list.empty()) {
+      return -1;  // No free memory chunk.
     }
+    int result = free_list.back();
+    free_list.pop_back();
+    if (result < 0 || static_cast<size_t>(result) >= element_size_) {
+      // This should never happen; it indicates corruption in the free list.
+      fprintf(stderr,
+              "ERROR: allocate_memory_slot() returning invalid index %d (element_size=%zu)\n",
+              result, element_size_);
+      return -1;
+    }
+    return result;
   }
   bool deallocate_memory_slot(int index) {
-    std::unique_lock<SpinMutex> lck(mtx);
-    free_list.push_back(index);
-    if (index < element_size_){
-      return true;
-    }else{
-      assert(false);
+    if (index < 0 || static_cast<size_t>(index) >= element_size_) {
+      fprintf(stderr,
+              "ERROR: deallocate_memory_slot() invalid index %d (element_size=%zu)\n",
+              index, element_size_);
       return false;
     }
+    std::unique_lock<SpinMutex> lck(mtx);
+    free_list.push_back(index);
+    return true;
   }
   size_t get_chunk_size() { return chunk_size_; }
   ibv_mr* get_mr_ori() { return mr_ori_; }
@@ -528,6 +587,8 @@ class RDMA_Manager {
   std::map<uint8_t, std::string> compute_nodes{};
   std::map<uint8_t, std::string> memory_nodes{};
   std::atomic<uint64_t> connection_counter = 0;// Reuse by both compute nodes and memory nodes
+  std::atomic<uint64_t> compute_sync_cside_round = 0;
+  std::atomic<uint64_t> compute_sync_mside_round = 0;
   std::map<std::string, std::pair<ibv_cq*, ibv_cq*>> cq_map_Mside; /* CQ Map */
   std::map<std::string, ibv_qp*> qp_map_Mside; /* QP Map */
   std::map<std::string, registered_qp_config*> qp_main_connection_info_Mside;

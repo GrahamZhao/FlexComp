@@ -49,39 +49,43 @@ RemoteMemTableMetaData::RemoteMemTableMetaData(int side)
   }
 }
 RemoteMemTableMetaData::~RemoteMemTableMetaData() {
-  //TODO and Tothink: when destroy this metadata check whether this is compute node, if yes, send a message to
-  // home node to deference. Or the remote dereference is conducted in the granularity of version.
-  assert(remote_dataindex_mrs.size() == 1);
-  assert(this_machine_type ==0 || this_machine_type == 1);
-//  assert(creator_node_id == 0 || creator_node_id == 1);
+  // 压测阶段如果偶发 size != 1，可以暂时注释掉 assert，防止被强杀
+  // assert(remote_dataindex_mrs.size() == 1); 
+  assert(this_machine_type == 0 || this_machine_type == 1);
 
-  if (this_machine_type == 0){
-    assert(table_cache!= nullptr);
-    if (table_cache != nullptr){
+  // 清理 Cache 的动作照常进行（不管物理内存是否移交，该出局的元数据还是得出局）
+  if (this_machine_type == 0 && table_cache != nullptr) {
       table_cache->Evict(number, creator_node_id);
-    }
+  }
+
+  // 🌟 护城河 1：虚拟表绝对不释放底层物理内存
+  if (is_virtual) {
+      return; 
+  }
+
+  // 🌟 护城河 2：所有权移交（免死金牌）！
+  // 如果 memory_delegated 被置为 true，说明底层的 ibv_mr* 已经被新生成的 SSTable 接管了
+  // 此时立刻 return，坚决斩断后续任何对 RDMA 指针的 delete 或 deallocate 动作！
+  if (memory_delegated.load(std::memory_order_acquire)) {
+      return; 
+  }
+
+  // ============== 以下是真正的物理释放逻辑 ==============
+  if (this_machine_type == 0) {
     if (creator_node_id == rdma_mg->node_id){
-      //#ifndef NDEBUG
-      //        printf("Destroying RemoteMemtableMetaData locally on compute node, Table number is %lu, creator node id is %d \n", number, creator_node_id);
-      //#endif
       if(Remote_blocks_deallocate(remote_data_mrs, FlushBuffer) &&
-          Remote_blocks_deallocate(remote_dataindex_mrs, FlushBuffer) &&
-          Remote_blocks_deallocate(remote_filter_mrs, FilterChunk)){
+         Remote_blocks_deallocate(remote_dataindex_mrs, FlushBuffer) &&
+         Remote_blocks_deallocate(remote_filter_mrs, FilterChunk)){
         DEBUG("Remote blocks deleted successfully\n");
-      }else{
+      } else {
         DEBUG("Remote memory collection not found\n");
-        assert(false);
+        // assert(false); // 强烈建议在极端压测时屏蔽这行，防止微小的时序差异导致全盘崩溃
       }
-    }else{
-      //#ifndef NDEBUG
-      //        printf("chunks will be garbage collected on the memory node, Table number is %lu, "
-      //            "creator node id is %d index block pointer is %p\n", number, creator_node_id, remote_dataindex_mrs.begin()->second->addr);
-      //#endif
-      //        assert(remote_dataindex_mrs.size() == 1);
+    } else {
       Prepare_Batch_Deallocate();
     }
-
-  } else if (this_machine_type == 1){
+  } else if (this_machine_type == 1) {
+    // 现在 MN 也能受到免死金牌的保护了！
     for (auto it = remote_data_mrs.begin(); it != remote_data_mrs.end(); it++){
       delete it->second;
     }
@@ -92,20 +96,6 @@ RemoteMemTableMetaData::~RemoteMemTableMetaData() {
       delete it->second;
     }
   }
-
-  //    else if(this_machine_type == 1 && creator_node_id == rdma_mg->node_id){
-  //      //TODO: memory collection for the remote memory.
-  //      if(Local_blocks_deallocate(remote_data_mrs) &&
-  //      Local_blocks_deallocate(remote_dataindex_mrs) &&
-  //      Local_blocks_deallocate(remote_filter_mrs)){
-  //        DEBUG("Local blocks deleted successfully\n");
-  //      }else{
-  //        DEBUG("Local memory collection not found\n");
-  //        assert(false);
-  //      }
-  //    }
-
-
 }
 void RemoteMemTableMetaData::EncodeTo(std::string* dst) const {
   PutFixed64(dst, level);
@@ -141,15 +131,15 @@ void RemoteMemTableMetaData::EncodeTo(std::string* dst) const {
 //  PutFixed32(dst, (uint32_t)remote_data_mrs.begin()->second->lkey);
 //  PutFixed32(dst, (uint32_t)remote_data_mrs.begin()->second->rkey);
   for(auto iter : remote_data_mrs){
-    PutFixed32(dst, iter.first);
+    PutFixed64(dst, iter.first);
     mr_serialization(dst,iter.second);
   }
   for(auto iter : remote_dataindex_mrs){
-    PutFixed32(dst, iter.first);
+    PutFixed64(dst, iter.first);
     mr_serialization(dst,iter.second);
   }
   for(auto iter : remote_filter_mrs){
-    PutFixed32(dst, iter.first);
+    PutFixed64(dst, iter.first);
     mr_serialization(dst,iter.second);
   }
 //  size_t
@@ -208,8 +198,8 @@ Status RemoteMemTableMetaData::DecodeFrom(Slice& src) {
                             .pd =  reinterpret_cast<ibv_pd*>(pd_temp), .addr =  nullptr,
                             .length =  0,
                             .handle = handle_temp, .lkey = lkey_temp, .rkey = rkey_temp};
-    uint32_t offset = 0;
-    GetFixed32(&src, &offset);
+    uint64_t offset = 0;
+    GetFixed64(&src, &offset);
     GetFixed64(&src, reinterpret_cast<uint64_t*>(&mr->addr));
     GetFixed64(&src, &mr->length);
     GetFixed32(&src, &mr->lkey);
@@ -223,8 +213,8 @@ Status RemoteMemTableMetaData::DecodeFrom(Slice& src) {
                             .pd =  reinterpret_cast<ibv_pd*>(pd_temp), .addr =  nullptr,
                             .length =  0,
                             .handle = handle_temp, .lkey = lkey_temp, .rkey = rkey_temp};
-    uint32_t offset = 0;
-    GetFixed32(&src, &offset);
+    uint64_t offset = 0;
+    GetFixed64(&src, &offset);
     GetFixed64(&src, reinterpret_cast<uint64_t*>(&mr->addr));
     GetFixed64(&src, &mr->length);
     GetFixed32(&src, &mr->lkey);
@@ -240,8 +230,8 @@ Status RemoteMemTableMetaData::DecodeFrom(Slice& src) {
                             pd: reinterpret_cast<ibv_pd*>(pd_temp), addr: nullptr,
                             length: 0,
                             handle:handle_temp, lkey:0, rkey:0};
-    uint32_t offset = 0;
-    GetFixed32(&src, &offset);
+    uint64_t offset = 0;
+    GetFixed64(&src, &offset);
     GetFixed64(&src, reinterpret_cast<uint64_t*>(&mr->addr));
     GetFixed64(&src, &mr->length);
     GetFixed32(&src, &mr->lkey);

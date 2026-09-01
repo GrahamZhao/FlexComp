@@ -22,6 +22,14 @@ FullFilterBlockBuilder::FullFilterBlockBuilder(ibv_mr* mr,
 
 }
 
+FullFilterBlockBuilder::FullFilterBlockBuilder(int bits_per_key)
+    : local_mr(nullptr),
+      bits_per_key_(bits_per_key),
+      num_probes_(LegacyNoLocalityBloomImpl::ChooseNumProbes(bits_per_key)),
+      result(heap_buffer_) {
+  // heap_buffer_ starts empty; result is a view of it
+}
+
 //TOTHINK: One block per bloom filter, then why there is a design for the while loop?
 // Is it a bad design?
 // Answer: Every bloomfilter corresponding to one block, but the filter offsets
@@ -90,17 +98,24 @@ uint32_t FullFilterBlockBuilder::CalculateSpace(const int num_entry,
   sz += 5;  // 4 bytes for num_lines, 1 byte for num_probes
   return sz;
 }
-void FullFilterBlockBuilder::Finish() {
+Slice FullFilterBlockBuilder::Finish() {
   uint32_t total_bits, num_lines;
   size_t num_entries = hash_entries_.size();
   CalculateSpace(num_entries, &total_bits, &num_lines);
 //  char* data =
 //      ReserveSpace(static_cast<int>(num_entries), &total_bits, &num_lines);
-  char* data = static_cast<char*>(const_cast<char*>(result.data()));
+  
   assert(total_bits%8 == 0);
+  size_t total_bytes = total_bits / 8 + 5;
 //  result.Reset(result.data(), total_bits/8);
-  assert(data);
-  assert(total_bits/8 + 5 <= local_mr->length);
+  char* data = nullptr;
+  if (local_mr != nullptr) {
+    assert(total_bytes <= local_mr->length);
+    data = static_cast<char*>(const_cast<char*>(result.data()));
+  } else {
+    heap_buffer_.resize(total_bytes, 0); // zero-initialized
+    data = &heap_buffer_[0];
+  }
   if (total_bits != 0 && num_lines != 0) {
     for (auto h : hash_entries_) {
 //      int log2_cache_line_bytes = std::log2(CACHE_LINE_SIZE);
@@ -137,10 +152,16 @@ void FullFilterBlockBuilder::Finish() {
   const char* const_data = data;
   hash_entries_.clear();
   result.Reset(data, total_bits / 8 + 5);
+  return result;
 //  return Slice(data, total_bits / 8 + 5);
 }
 void FullFilterBlockBuilder::Reset() {
-  result.Reset(static_cast<char*>(local_mr->addr),0);
+  if (local_mr != nullptr) {
+    result.Reset(static_cast<char*>(local_mr->addr),0);
+  } else {
+    heap_buffer_.clear();
+    result = Slice("");
+  }
 }
 void FullFilterBlockBuilder::Move_buffer(const char* p){
   result.Reset(p,0);
@@ -183,11 +204,86 @@ void FullFilterBlockBuilder::Move_buffer(const char* p){
 //  start_.clear();
 //}
 
+FullFilterBlockReader::FullFilterBlockReader(const Slice& contents, FilterSide side, bool owned)
+    : filter_content(contents),
+      base_ptr_(contents.data()),
+      data_(contents.data()),
+      rdma_mg_(nullptr),   // 不使用 RDMA
+      filter_side(side),
+      is_virtual(true),
+      is_owned(owned) {
+        uint32_t len_with_meta = static_cast<uint32_t>(contents.size());
+  if (len_with_meta <= 5) {
+    // filter is empty or broken. Treat like zero keys added.
+    std::cerr << "corrupt bloom filter" << std::endl;
+  }
+
+  // Legacy Bloom filter data:
+  //             0 +-----------------------------------+
+  //               | Raw Bloom filter data             |
+  //               | ...                               |
+  //           len +-----------------------------------+
+  //               | byte for num_probes or            |
+  //               |   marker for new implementations  |
+  //         len+1 +-----------------------------------+
+  //               | four bytes for number of table_cache    |
+  //               |   lines                           |
+  // len_with_meta +-----------------------------------+
+
+  num_probes_ =
+      static_cast<int>(contents.data()[len_with_meta - 5]);
+  // NB: *num_probes > 30 and < 128 probably have not been used, because of
+  // BloomFilterPolicy::initialize, unless directly calling
+  // LegacyBloomBitsBuilder as an API, but we are leaving those cases in
+  // limbo with LegacyBloomBitsReader for now.
+
+  if (num_probes_ < 1) {
+    // Note: < 0 (or unsigned > 127) indicate special new implementations
+    // (or reserved for future use)
+    if (num_probes_ == -1) {
+      // Marker for newer Bloom implementations
+      std::cerr << "corrupt bloom filter" << std::endl;
+      exit(1);
+
+    }
+    // otherwise
+    // Treat as zero probes (always FP) for now.
+    std::cerr << "corrupt bloom filter" << std::endl;
+    exit(1);
+
+  }
+  // else attempt decode for LegacyBloomBitsReader
+
+  assert(num_probes_ >= 1);
+  assert(num_probes_ <= 127);
+
+  uint32_t len = len_with_meta - 5;
+  assert(len > 0);
+
+  num_lines_ = DecodeFixed32(contents.data() + len_with_meta - 4);
+//  uint32_t log2_cache_line_size;
+  if (num_lines_ * CACHE_LINE_SIZE == len) {
+    // Common case
+    log2_cache_line_size_ = std::log2(CACHE_LINE_SIZE);
+  } else if (num_lines_ == 0 || len % num_lines_ != 0) {
+    // Invalid (no solution to num_lines * x == len)
+    // Treat as zero probes (always FP) for now.
+    std::cerr << "corrupt bloom filter" << std::endl;
+    exit(1);
+  }
+//  printf("Filter Block created, address is %p\n", this->filter_content.data());
+
+}
+
+
 FullFilterBlockReader::FullFilterBlockReader(
     const Slice& contents, std::shared_ptr<RDMA_Manager> rdma_mg,
     FilterSide side)
-    :filter_content(contents), data_(contents.data()), rdma_mg_(rdma_mg),
-    filter_side(side){
+    :filter_content(contents), base_ptr_(contents.data()),
+    data_(contents.data()), rdma_mg_(rdma_mg),
+    filter_side(side),
+    is_virtual(false), // 🌟 核心：明确它是真实 RDMA 数据，不是虚的
+    is_owned(false){
   uint32_t len_with_meta = static_cast<uint32_t>(contents.size());
   if (len_with_meta <= 5) {
     // filter is empty or broken. Treat like zero keys added.
@@ -283,14 +379,20 @@ bool FullFilterBlockReader::KeyMayMatch(const Slice& key) {
 
 }
 FullFilterBlockReader::~FullFilterBlockReader() {
-  if (filter_side == Compute){
-    if (!rdma_mg_->Deallocate_Local_RDMA_Slot((void*)filter_content.data(), FilterChunk)){
-//      printf("Filter Block deregisteration failed\n");
-    }else{
-//          printf("Filter block deregisteration successfully, Address is %p\n", this->filter_content.data());
+  if (!is_virtual) {
+    if (filter_side == Compute){
+      if (!rdma_mg_->Deallocate_Local_RDMA_Slot((void*)filter_content.data(), FilterChunk)){
+  //      printf("Filter Block deregisteration failed\n");
+      }else{
+  //          printf("Filter block deregisteration successfully, Address is %p\n", this->filter_content.data());
+      }
     }
   }
-
+  if (is_owned && base_ptr_ != nullptr) {
+    delete[] const_cast<char*>(base_ptr_); 
+    data_ = nullptr;
+    base_ptr_ = nullptr;
+  }
 }
 
 }  // namespace TimberSaw

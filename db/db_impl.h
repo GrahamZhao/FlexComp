@@ -8,6 +8,8 @@
 #include "db/dbformat.h"
 #include "db/log_writer.h"
 #include "db/snapshot.h"
+#include "db/table_cache.h"
+#include <queue>
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -33,6 +35,21 @@ class Version;
 class VersionEdit;
 class VersionSet;
 class MemTableList;
+// CN 本地暂存的元数据，避免 RDMA 读放大
+struct BuiltMeta {
+  uint64_t file_num;
+  Block* index_block;
+  FullFilterBlockReader* filter_block;
+  InternalKey smallest; // 新增：记录新表最小键
+  InternalKey largest;  // 新增：记录新表最大键
+};
+
+// 专门为批量对齐任务定义的参数结构体
+struct AlignmentGroupTaskArgs {
+    DBImpl* db;
+    std::vector<std::shared_ptr<RemoteMemTableMetaData>> group_metas;
+    int level;
+};
 //TODO: make memtableversionlist and LSM versionset 's function integrated into
 // Superversion.
 struct SuperVersion {
@@ -100,6 +117,7 @@ class DBImpl : public DB{
   Status Get(const ReadOptions& options, const Slice& key,
              std::string* value) override;
   Iterator* NewIterator(const ReadOptions&) override;
+  Iterator* NewIterator(const ReadOptions& options, const Slice& key) override;
 //#ifdef BYTEADDRESSABLE
 //  Iterator* NewSEQIterator(const ReadOptions&) override;
 //#endif
@@ -225,15 +243,36 @@ class DBImpl : public DB{
       EXCLUSIVE_LOCKS_REQUIRED(undefine_mutex);
   Status DoCompactionWork(CompactionState* compact)
       EXCLUSIVE_LOCKS_REQUIRED(undefine_mutex);
+  // zqy
+  Status DoIndexMerge(CompactionState* compact)
+      EXCLUSIVE_LOCKS_REQUIRED(undefine_mutex);
   void ProcessKeyValueCompaction(SubcompactionState* sub_compact);
+  void ProcessIndexCompaction(SubcompactionState* sub_compact);
   //TODO: We could probably use corotine to do the compaction because the compaction for
   // large key value size can have large cpu stall time for memroy copy.
+  Status DoIndexMergeWithSubcompaction(CompactionState* compact);
   Status DoCompactionWorkWithSubcompaction(CompactionState* compact);
   Status OpenCompactionOutputFile(SubcompactionState* compact);
   Status OpenCompactionOutputFile(CompactionState* compact);
   Status FinishCompactionOutputFile(SubcompactionState* compact,
                                     Iterator* input);
   Status FinishCompactionOutputFile(CompactionState* compact, Iterator* input);
+  Status FinishIndexMergeFile(SubcompactionState* compact,
+                                    Iterator* input);
+  Status FinishIndexMergeFile(CompactionState* compact,
+                                    Iterator* input);
+  bool ShouldTriggerDataAlignment(std::shared_ptr<RemoteMemTableMetaData> meta);
+  bool ShouldTriggerGroupDataAlignment(int level, const std::vector<std::shared_ptr<RemoteMemTableMetaData>>& group_metas);
+  // 放在 db_impl.cc 的匿名 namespace 里，或者定义在 DBImpl 内部
+  struct AlignmentTaskArgs {
+    DBImpl* db;
+    std::shared_ptr<RemoteMemTableMetaData> meta;
+  };
+  static void BGAlignmentWrapper(void* arg);
+  void DoBackgroundAlignment(std::shared_ptr<RemoteMemTableMetaData> meta);
+  void DoBatchBackgroundAlignment(int level, const std::vector<std::shared_ptr<RemoteMemTableMetaData>>& group_metas);
+  static void BGBatchAlignmentWrapper(void* arg);
+
   Status InstallCompactionResults(CompactionState* compact,
                                   std::unique_lock<std::mutex>* lck_sv)
       EXCLUSIVE_LOCKS_REQUIRED(undefine_mutex);
@@ -243,6 +282,8 @@ class DBImpl : public DB{
 //  SuperVersion* GetReferencedSuperVersion(DBImpl* db);
 
   void NearDataCompaction(Compaction* c);
+
+  Status DataAlignment(Table* virtual_table, uint8_t shard_target_node_id);
 //  void Communication_To_Home_Node();
   void Edit_sync_to_remote(VersionEdit* edit, uint8_t target_node_id);
   const Comparator* user_comparator() const {

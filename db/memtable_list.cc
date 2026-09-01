@@ -832,7 +832,6 @@ Status FlushJob::BuildTable(const std::string& dbname, Env* env,
                             IO_type type, uint8_t target_node_id,
                             Table_Type table_type) {
   Status s;
-//  meta->file_size = 0;
   iter->SeekToFirst();
 #ifndef NDEBUG
   int Not_drop_counter = 0;
@@ -842,111 +841,144 @@ Status FlushJob::BuildTable(const std::string& dbname, Env* env,
   std::string current_user_key;
   bool has_current_user_key = false;
   TableBuilder* builder;
-  if (iter->Valid()) {
-    if (table_type == block_based){
-      builder = new TableBuilder_ComputeSide(options, type, target_node_id);
+  // std::cout << "BuildTable!!!" << std::endl;
+  
+  // 防御：MemTable 极其罕见的绝对为空
+  if (!iter->Valid()) {
+    return Status::OK();
+  }
 
-    } else{
-      builder = new TableBuilder_BACS(options, type, target_node_id);
-    }
-    meta->table_type = table_type;
-    meta->smallest.DecodeFrom(iter->key());
-    Slice key;
-    for (; iter->Valid(); iter->Next()) {
-      key = iter->key();
-//      assert(key.data()[0] == '0');
-      bool drop = false;
-      if (!ParseInternalKey(key, &ikey)) {
-        // Do not hide error keys
-        current_user_key.clear();
-        has_current_user_key = false;
-        printf("Corrupt key value detected\n");
-        s = Status::IOError("Corrupt key value detected\n");
-        break;
+  if (table_type == block_based){
+    builder = new TableBuilder_ComputeSide(options, type, target_node_id);
+  } else{
+    builder = new TableBuilder_BACS(options, type, target_node_id);
+  }
+  
+  meta->table_type = table_type;
+  builder->SetFileNum(meta->number);
+  Slice key;
+  
+  for (; iter->Valid(); iter->Next()) {
+    key = iter->key();
+    bool drop = false;
+    
+    if (!ParseInternalKey(key, &ikey)) {
+      current_user_key.clear();
+      has_current_user_key = false;
+      printf("Corrupt key value detected\n");
+      s = Status::IOError("Corrupt key value detected\n");
+      break;
+    } else {
+      if (!has_current_user_key ||
+          user_cmp->Compare(ikey.user_key, Slice(current_user_key)) != 0) {
+        current_user_key.assign(ikey.user_key.data(), ikey.user_key.size());
+        has_current_user_key = true;
       } else {
-        if (!has_current_user_key ||
-            user_cmp->Compare(ikey.user_key, Slice(current_user_key)) != 0) {
-          // First occurrence of this user key
-          current_user_key.assign(ikey.user_key.data(), ikey.user_key.size());
-          has_current_user_key = true;
-          // this will result in the key not drop, next if will always be false because of the last_sequence_for_key.
-        }else{
-          drop = true;
-        }
+        drop = true;
       }
+    }
+    
 #ifndef NDEBUG
-      number_of_key++;
+    number_of_key++;
 #endif
-      if (!drop){
-#ifndef NDEBUG
-        Not_drop_counter++;
-#endif
-        builder->Add(key, iter->value());
+
+    if (!drop) {
+      // 绝对纯净的 Smallest / Largest 边界记录
+      if (builder->get_numentries() == 0) {
+        meta->smallest.DecodeFrom(key); 
       }
+      builder->AddwithFileNum(key, iter->value(), meta->number);
+      meta->largest.DecodeFrom(key);    
 
-    }
-
-    if (s.ok()) {
-//      assert(key.data()[0] == '0');
-      meta->largest.DecodeFrom(key);
-    } else{
-      delete builder;
-      return s;
-    }
 #ifndef NDEBUG
-    printf("For flush, Total number of key touched is %d, KV left is %d\n", number_of_key,
-           Not_drop_counter);
+      Not_drop_counter++;
 #endif
-    // Finish and check for builder errors
-
-    s = builder->Finish();
-    builder->get_datablocks_map(meta->remote_data_mrs);
-    builder->get_dataindexblocks_map(meta->remote_dataindex_mrs);
-    builder->get_filter_map(meta->remote_filter_mrs);
-
-
-    meta->file_size = 0;
-
-    for(auto iter : meta->remote_data_mrs){
-      meta->file_size += iter.second->length;
-    }
-    meta->num_entries = builder->get_numentries();
-    DEBUG_arg("SSTable size is %lu \n", meta->file_size);
-    assert(builder->FileSize() == meta->file_size);
-    delete builder;
-//TOFIX: temporarily disable the verification of index block.
-//#ifndef NDEBUG
-//    sleep(10);
-//#endif
-
-    // The index checking below is supposed
-    if (s.ok()) {
-      // Verify that the table is usable
-      Iterator* it = table_cache->NewIterator(ReadOptions(), meta);
-      s = it->status();
-//#ifndef NDEBUG
-//      it->SeekToFirst();
-//      size_t counter = 0;
-//      while(it->Valid()){
-//        counter++;
-//        it->Next();
-//      }
-//      assert(counter = Not_drop_counter);
-//#endif
-      delete it;
     }
   }
 
-  // Check for input iterator errors
-  if (!iter->status().ok()) {
+  // 雷霆拦截幽灵空壳表
+  if (s.ok() && builder->get_numentries() == 0) {
+    builder->Abandon();
+    meta->file_size = 0;
+    meta->num_entries = 0;
+    delete builder;
+    std::cout << "⚠️ [Flush] Table " << meta->number 
+              << " has 0 valid entries after deduplication. Abandoned!" << std::endl;
+    return Status::OK(); 
+  }
+
+  if (!s.ok()) {
+    builder->Abandon();
+    delete builder;
+    return s;
+  }
+
+#ifndef NDEBUG
+  printf("For flush, Total number of key touched is %d, KV left is %d\n", number_of_key,
+         Not_drop_counter);
+#endif
+
+  // ---------------------------------------------------------
+  // 🚀 核心重构：一箭双雕！
+  // 1. 发送 RDMA 完成落盘。
+  // 2. 截胡硬拷贝出剥离了 5 字节 Trailer 的纯净 Block 数据！
+  // ---------------------------------------------------------
+  Block* safe_index = nullptr;
+  FullFilterBlockReader* safe_filter = nullptr;
+  
+  s = builder->FinishAndGetMeta(&safe_index, &safe_filter);
+
+  // 提取远端元数据映射
+  builder->get_datablocks_map(meta->remote_data_mrs);
+  builder->get_dataindexblocks_map(meta->remote_dataindex_mrs);
+  builder->get_filter_map(meta->remote_filter_mrs);
+
+  meta->file_size = 0;
+  for(auto mr : meta->remote_data_mrs){
+    meta->file_size += mr.second->length;
+  }
+  
+  meta->num_entries = builder->get_numentries();
+  DEBUG_arg("SSTable size is %lu \n", meta->file_size);
+  meta->physical_size = builder->FileSize();
+
+  // 🌟 此时数据已绝对安全地转移到 safe_index 和 safe_filter
+  // 彻底摧毁 builder，释放底层 RDMA 缓冲槽，彻底告别悬空指针！
+  delete builder;
+
+  if (s.ok()) {
+    // ---------------------------------------------------------
+    // 🌟 终极零拷贝缓存预热 (Zero-Copy Cache Insertion)
+    // ---------------------------------------------------------
+    auto table_rep = new Table::Rep(options);
+    table_rep->_is_virtual = false; // Flush 产生的是真实表
+    table_rep->status = Status::OK();
+    table_rep->remote_table = meta;
+    table_rep->cache_id = (options.block_cache ? options.block_cache->NewId() : 0);
+    
+    // 把硬拷贝出来、绝对安全的指针过继给 Rep
+    table_rep->index_block = safe_index;
+    table_rep->filter = safe_filter;
+
+    // 创造生命，并强行上户口！
+    Table* table_obj = Table::CreateVirtualTable(table_rep);
+    table_cache->InsertVirtualTable(table_obj);
+
+#ifndef NDEBUG
+    std::cout << "🚀 [Flush] Table " << meta->number 
+              << " safely extracted and zero-copy inserted into TableCache!" << std::endl;
+#endif
+  } else {
+    // 如果 Flush 失败，负责清理刚刚硬拷贝出来的内存
+    delete safe_index;
+    delete safe_filter;
+  }
+
+  // 兜底检查迭代器状态
+  if (iter && !iter->status().ok()) {
     s = iter->status();
   }
 
-//  if (s.ok() && !meta->remote_data_mrs.empty()) {
-//    // Keep it
-//  } else {
-//    env->RemoveFile(fname);
-//  }
   return s;
 }
 }  // namespace ROCKSDB_NAMESPACE

@@ -33,7 +33,7 @@ class Writer;
 }
 
 class Compaction;
- class FlushJob;
+class FlushJob;
 class Iterator;
 class MemTable;
 class TableBuilder_ComputeSide;
@@ -42,6 +42,7 @@ class Version;
 class VersionSet;
 class WritableFile;
 class TableBuilder;
+class FullFilterBlockReader;
 namespace {
 enum SaverState {
   kNotFound,
@@ -124,6 +125,28 @@ class Version {
   // yield the contents of this Version when merged together.
   // REQUIRES: This version has been saved (see VersionSet::SaveTo)
   void AddIterators(const ReadOptions&, std::vector<Iterator*>* iters);
+
+  // 专门托管降维生成的临时 vector，Version 析构时记得循环 delete 它里面的指针
+  std::vector<std::vector<std::shared_ptr<RemoteMemTableMetaData>>*> run_groups_cache_;
+
+  // 🌟 1. 定义家族分组结构
+  struct RunGroup {
+    bool is_indep;
+    uint64_t max_file_number;
+    std::vector<std::shared_ptr<RemoteMemTableMetaData>> files;
+  };
+
+  // 🌟 2. 增加一个数组成员，保存每一层的预计算分组
+  std::vector<RunGroup> tiering_runs_[config::kNumLevels];
+
+  // 🌟 3. 增加一个预计算函数声明
+  void InitTieringRuns(int tiering_max_level, const InternalKeyComparator& icmp);
+
+    
+  Iterator* NewConcatenatingIteratorForRun(const ReadOptions& options,
+                                           int level,
+                                           const RunGroup& run) const;
+
 //#ifdef BYTEADDRESSABLE
 //  void AddSEQIterators(const ReadOptions&, std::vector<Iterator*>* iters);
 //#endif
@@ -251,6 +274,9 @@ class Version {
     printf("Total file size is %Lf\n", total_file_memory_usage/ (1024.0L*1024.0L*1024.0L));
   }
   std::shared_ptr<RemoteMemTableMetaData> FindFileByNumber(int level, uint64_t file_number, uint8_t node_id);
+  std::vector<std::shared_ptr<RemoteMemTableMetaData>> in_progress[config::kNumLevels];
+  std::array<double, config::kNumLevels - 1> compaction_score_;
+  std::array<int, config::kNumLevels - 1> compaction_level_;
  private:
   friend class Compaction;
   friend class VersionSet;
@@ -294,7 +320,7 @@ class Version {
 
   // List of files per level
   std::vector<std::shared_ptr<RemoteMemTableMetaData>> levels_[config::kNumLevels];
-  std::vector<std::shared_ptr<RemoteMemTableMetaData>> in_progress[config::kNumLevels];
+  
 //  double score[config::kNumLevels];
   // Next file to compact based on seek stats.
   std::shared_ptr<RemoteMemTableMetaData> file_to_compact_;
@@ -303,8 +329,7 @@ class Version {
   // Level that should be compacted next and its compaction score.
   // Score < 1 means compaction is not strictly needed.  These fields
   // are initialized by Finalize().
-  std::array<double, config::kNumLevels - 1> compaction_score_;
-  std::array<int, config::kNumLevels - 1> compaction_level_;
+
 #ifndef NDENUG
   std::vector<int> ref_mark_collection;
   std::vector<int> unref_mark_collection;
@@ -426,6 +451,11 @@ class VersionSet {
   // The caller should delete the iterator when no longer needed.
   Iterator* MakeInputIterator(Compaction* c);
   Iterator* MakeInputIteratorMemoryServer(Compaction* c);
+
+  Iterator* MakeIndexIterator(Compaction* c);
+
+  std::atomic<bool> level_is_locked_[config::kNumLevels]{};
+
 //  Iterator* NewIterator(std::shared_ptr<RemoteMemTableMetaData> f);
   // Returns true iff some level needs a compaction.
   bool NeedsCompaction() const {
@@ -559,7 +589,15 @@ class Compaction {
 #endif
   // Return the ith mem_vec file at "level()+which" ("which" must be 0 or 1).
   std::shared_ptr<RemoteMemTableMetaData> input(int which, int i) const { return inputs_[which][i]; }
-
+  // 垃圾回收站：专门托管降维生成的临时 vector
+  std::vector<std::vector<std::shared_ptr<RemoteMemTableMetaData>>*> run_groups_cache_;
+  void RegisterRunGroupCache(std::vector<std::shared_ptr<RemoteMemTableMetaData>>* cache) {
+    // 🌟 核心修复：加锁！确保同一时刻只有一个线程能操作这个 vector！
+    std::lock_guard<std::mutex> lock(cache_mutex_);
+    run_groups_cache_.push_back(cache);
+  }
+  // 🌟 新增：专门保护 run_group_cache_ (或者你那个 vector 的名字) 的锁
+  std::mutex cache_mutex_;
   // Maximum size of files to build during this compaction.
   // NOte 420 is a measure to guarantee the Data of SSTable is strictly less than 64MB.
   //TODO: change the 420 if it have impact to the performance.
@@ -636,9 +674,17 @@ struct CompactionOutput {
   uint64_t number;
   uint64_t file_size;
   InternalKey smallest, largest;
-  std::map<uint32_t , ibv_mr*> remote_data_mrs;
-  std::map<uint32_t , ibv_mr*> remote_dataindex_mrs;
-  std::map<uint32_t , ibv_mr*> remote_filter_mrs;
+  std::map<uint64_t , ibv_mr*> remote_data_mrs;
+  std::map<uint64_t , ibv_mr*> remote_dataindex_mrs;
+  std::map<uint64_t , ibv_mr*> remote_filter_mrs;
+  // TODO: 需要加上构造Table::Rep的参数
+  // Options options;
+  // Status status;
+  // uint64_t cache_id; // rep->cache_id = (options.block_cache ? options.block_cache->NewId() : 0);
+  FullFilterBlockReader* filter;
+  // BlockHandle metaindex_handle;  // Handle to metaindex_block: saved from footer
+  Block* index_block;
+  uint64_t jump_count;
 };
 struct SubcompactionState {
   Compaction* const compaction;

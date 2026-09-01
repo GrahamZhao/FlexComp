@@ -17,6 +17,7 @@ struct Options;
 class BlockBuilder {
  public:
   explicit BlockBuilder(const Options* options, ibv_mr* mr);
+  explicit BlockBuilder(const Options* options);
 
   BlockBuilder(const BlockBuilder&) = delete;
   BlockBuilder& operator=(const BlockBuilder&) = delete;
@@ -51,6 +52,7 @@ class BlockBuilder {
   int counter_;                     // Number of entries emitted since restart
   bool finished_;                   // Has Finish() been called?
   std::string last_key_;
+  std::string heap_buffer_;
 };
 
 }  // namespace TimberSaw

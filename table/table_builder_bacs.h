@@ -25,12 +25,14 @@ class BlockHandle;
 
 //enum IO_type {Compact, Flush};
 class TimberSaw_EXPORT TableBuilder_BACS : public TableBuilder{
+
  public:
+  friend class DB_Impl;
   // Create a builder that will store the contents of the table it is
   // building in *file.  Does not close the file.  It is up to the
   // caller to close the file after calling Finish().
   TableBuilder_BACS(const Options& options, IO_type type,
-                    uint8_t target_node_id);
+                    uint8_t target_node_id, bool use_rdma_for_building = true);
   //  TableBuilder_ComputeSide() = default;
   TableBuilder_BACS(const TableBuilder_BACS&) = delete;
   TableBuilder_BACS& operator=(const TableBuilder_BACS&) = delete;
@@ -50,6 +52,10 @@ class TimberSaw_EXPORT TableBuilder_BACS : public TableBuilder{
   // REQUIRES: key is after any previously added key according to comparator.
   // REQUIRES: Finish(), Abandon() have not been called
   void Add(const Slice& key, const Slice& value) override;
+
+  void AddwithFileNum(const Slice& key, const Slice& value, uint64_t file_num) override;
+
+  void AddIndex(const Slice& key, const Slice& value) override;
 
   // Advanced operation: flush any buffered key/value pairs to remote memory.
   // Can be used to ensure that two adjacent entries never live in
@@ -82,6 +88,19 @@ class TimberSaw_EXPORT TableBuilder_BACS : public TableBuilder{
   // Size of the file generated so far.  If invoked after a successful
   // Finish() call, returns the size of the final generated file.
   uint64_t FileSize() const override;
+  Block* IndexBlock() const override;
+  void AbandonBlocks() const override;
+  FullFilterBlockReader* FilterBlock() const override;
+  Status FinishAndGetMeta(Block** safe_index_block, 
+                              FullFilterBlockReader** safe_filter_block) override;
+  // 🌟 专为存算分离设计的“带截胡功能”的新函数
+  void FinishAndGetDataIndexBlock(BlockBuilder* block, BlockHandle* handle,
+                                  CompressionType compressiontype, size_t& block_size,
+                                  Block** safe_index_block) override;
+
+  void FinishAndGetFilterBlock(FullFilterBlockBuilder* block, BlockHandle* handle,
+                               CompressionType compressiontype, size_t& block_size,
+                               FullFilterBlockReader** safe_filter_block) override;
   bool ok() const override { return status().ok(); }
   void FinishDataBlock(BlockBuilder* block, BlockHandle* handle,
                        CompressionType compressiontype) override;
@@ -91,10 +110,13 @@ class TimberSaw_EXPORT TableBuilder_BACS : public TableBuilder{
   void FinishFilterBlock(FullFilterBlockBuilder* block, BlockHandle* handle,
                          CompressionType compressiontype,
                          size_t& block_size) override;
-  void get_datablocks_map(std::map<uint32_t, ibv_mr*>& map) override;
-  void get_dataindexblocks_map(std::map<uint32_t, ibv_mr*>& map) override;
-  void get_filter_map(std::map<uint32_t, ibv_mr*>& map) override;
+  void get_datablocks_map(std::map<uint64_t, ibv_mr*>& map) override;
+  void get_dataindexblocks_map(std::map<uint64_t, ibv_mr*>& map) override;
+  void get_filter_map(std::map<uint64_t, ibv_mr*>& map) override;
   size_t get_numentries() override;
+  void SetFileNum(uint64_t file_num) override;
+  bool bypass_rdma_ = false;
+  void SetBypassRDMA() override { bypass_rdma_ = true; }
  protected:
 
 

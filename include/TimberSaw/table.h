@@ -34,10 +34,10 @@ class TimberSaw_EXPORT Table {
     Rep(const Options& options) : options(options) {
 
     }
-    ~Rep() {
-      delete filter;
-      //    delete[] filter_data;
-      delete index_block;
+    virtual ~Rep() {
+      // printf("DEBUG: Rep destructing. Filter: %p, Index: %p\n", filter, index_block);
+      if (filter) { delete filter; filter = nullptr; }
+      if (index_block) { delete index_block; index_block = nullptr; }
     }
 
     Options options;
@@ -51,6 +51,7 @@ class TimberSaw_EXPORT Table {
 
     BlockHandle metaindex_handle;  // Handle to metaindex_block: saved from footer
     Block* index_block;
+    bool _is_virtual = false;
 //    Table_Type table_type = byte_addressable;
 //#ifdef BYTEADDRESSABLE
 //    Iterator* index_iter;
@@ -76,12 +77,30 @@ class TimberSaw_EXPORT Table {
   Table& operator=(const Table&) = delete;
 
   ~Table();
-
+  static Table* CreateVirtualTable(Rep* rep) {
+    return new Table(rep); // 堆上
+  }
   // Returns a new iterator over the table contents.
   // The result of NewIterator() is initially invalid (caller must
   // call one of the Seek methods on the iterator before using it).
   Iterator* NewIterator(const ReadOptions&) const;
+  // zqy
+  Iterator* NewIndexIterator(const ReadOptions&) const;
   size_t GetIndexAndMetaSize(){return rep->index_block->size() + rep->filter->filter_content.size();}
+#ifdef DMTREE_MEMORY_USAGE
+  size_t GetApproximateHeapUsage() const {
+    size_t bytes = sizeof(Table) + sizeof(Rep);
+    if (rep->index_block != nullptr) {
+      bytes += sizeof(Block);
+      bytes += rep->index_block->size();
+    }
+    if (rep->filter != nullptr) {
+      bytes += sizeof(FullFilterBlockReader);
+      bytes += rep->filter->filter_content.size();
+    }
+    return bytes;
+  }
+#endif
 //  Iterator* NewSEQIterator(const ReadOptions&) const;
 //  void GetKV(Iterator* iiter);
 

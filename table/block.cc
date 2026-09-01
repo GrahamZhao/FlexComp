@@ -19,7 +19,8 @@ Block::Block(const BlockContents& contents, BlockType type)
     : data_(contents.data.data()),
       size_(contents.data.size()),
       RDMA_Regiested(true),
-      type_(type) {
+      type_(type),
+      owned_(false) {
   if (size_ < sizeof(uint32_t)) {
     size_ = 0;  // Error marker
   } else {
@@ -44,7 +45,49 @@ Block::Block(const BlockContents& contents, BlockType type)
 //  }
 }
 
+Block::Block(const Slice& data, BlockType type, bool copy)
+    : size_(data.size()),
+      RDMA_Regiested(false),  // local block, not RDMA registered
+      type_(type) {
+  
+  if (copy) {
+    // Allocate and copy data
+    char* buf = new char[size_];
+    memcpy(buf, data.data(), size_);
+    data_ = buf;
+    owned_ = true;  // you'll need this flag (see below)
+  } else {
+    // Just reference external data (caller must ensure lifetime)
+    data_ = data.data();
+    owned_ = false;
+  }
+
+  // Same validation logic as original constructor
+  if (size_ < sizeof(uint32_t)) {
+    size_ = 0;
+  } else {
+    size_t max_restarts_allowed = (size_ - sizeof(uint32_t)) / sizeof(uint32_t);
+    if (NumRestarts() > max_restarts_allowed) {
+      assert(false);
+      size_ = 0;
+    } else {
+      restart_offset_ = size_ - (1 + NumRestarts()) * sizeof(uint32_t);
+    }
+  }
+
+  // Set rdma_mg_ based on type (same as before)
+  if (type == Block_On_Memory_Side || type == Block_On_Memory_Side_Compressed) {
+    rdma_mg_ = Memory_Node_Keeper::rdma_mg;
+  } else {
+    rdma_mg_ = Env::Default()->rdma_mg;
+  }
+}
+
 Block::~Block() {
+  if (owned_) {
+    delete[] data_;
+    return;
+  }
   if (RDMA_Regiested) {
 //    DEBUG("Block garbage collected!\n");
 //    No need to deallocate the data block from RDMA memory allocator since it is thread local.
@@ -56,7 +99,7 @@ Block::~Block() {
       return;
     }
 
-    if (type_ == IndexBlock && rdma_mg_->Deallocate_Local_RDMA_Slot((void*)data_, IndexChunk)){
+    if (type_ == IndexBlock && rdma_mg_->Deallocate_Local_RDMA_Slot((void*)data_, FlushBuffer)){
 //      printf("Index Block RDMA registered memory deallocated successfully, address is %p\n", this->data_);
       return;
     }

@@ -7,9 +7,18 @@
 #endif
 #include <sys/types.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
 
 #include "TimberSaw/cache.h"
 #include "db/table_cache.h"
@@ -78,15 +87,15 @@ static int FLAGS_load_vs_num = 1;
 static int FLAGS_reads = -1;
 
 // Number of concurrent threads to run.
-static int FLAGS_threads = 1;
+static int FLAGS_threads = 32;
 
 // Size of each value
 static int FLAGS_value_size = 400;
 // Size of each value
-static int FLAGS_key_size = 20;
+static int FLAGS_key_size = 24;
 // Arrange to generate values that shrink to this fraction of
 // their original size after compression
-static double FLAGS_compression_ratio = 0.5;
+static double FLAGS_compression_ratio = 1;
 
 // Print histogram of operation timings
 static bool FLAGS_histogram = false;
@@ -99,22 +108,22 @@ static bool FLAGS_comparisons = false;
 
 // Number of bytes to buffer in memtable before compacting
 // (initialized to default value by "main")
-static int FLAGS_write_buffer_size = 0;
+static int FLAGS_write_buffer_size = 64 * 1024 * 1024;
 
 // Number of bytes written to each file.
 // (initialized to default value by "main")
-static int FLAGS_max_file_size = 0;
+static int FLAGS_max_file_size = 64 * 1024 * 1024;
 
 // Approximate size of user data packed per block (before compression.
 // (initialized to default value by "main")
-static int FLAGS_block_size = 0;
+static int FLAGS_block_size = 8192;
 
 // Number of bytes to use as a table_cache of uncompressed data.
 // Negative means use no table_cache.
-static int FLAGS_cache_size = -1;
+static int64_t FLAGS_cache_size = 8LL * 1024 * 1024 * 1024;
 
 // Maximum number of files to keep open at the same time (use default if == 0)
-static int FLAGS_open_files = 0;
+static int FLAGS_open_files = 100000;
 
 static int FLAGS_block_restart_interval = 1;
 // Bloom filter bits per key.
@@ -144,6 +153,156 @@ static const char* FLAGS_db = nullptr;
 static int FLAGS_readwritepercent = 90;
 static int FLAGS_ops_between_duration_checks = 2000;
 static int FLAGS_duration = 0;
+
+// Parameters for the key-range based MixGraph workload described in
+// "Characterizing, Modeling, and Benchmarking RocksDB Key-Value Workloads at
+// Facebook" (FAST '20).
+static double FLAGS_keyrange_dist_a = 0.0;
+static double FLAGS_keyrange_dist_b = 0.0;
+static double FLAGS_keyrange_dist_c = 0.0;
+static double FLAGS_keyrange_dist_d = 0.0;
+static int64_t FLAGS_keyrange_num = 1;
+static double FLAGS_key_dist_a = 0.0;
+static double FLAGS_key_dist_b = 0.0;
+static double FLAGS_value_theta = 0.0;
+static double FLAGS_value_k = 0.2615;
+static double FLAGS_value_sigma = 25.45;
+static double FLAGS_iter_theta = 0.0;
+static double FLAGS_iter_k = 2.517;
+static double FLAGS_iter_sigma = 14.236;
+static double FLAGS_mix_get_ratio = 1.0;
+static double FLAGS_mix_put_ratio = 0.0;
+static double FLAGS_mix_seek_ratio = 0.0;
+static int64_t FLAGS_mix_max_scan_len = 10000;
+static int64_t FLAGS_mix_max_value_size = 1024;
+static bool FLAGS_sine_mix_rate = false;
+static int64_t FLAGS_sine_mix_rate_interval_milliseconds = 10000;
+static double FLAGS_sine_mix_rate_noise = 0.0;
+static double FLAGS_sine_a = 1.0;
+static double FLAGS_sine_b = 1.0;
+static double FLAGS_sine_c = 0.0;
+static double FLAGS_sine_d = 1.0;
+
+static bool BenchmarkListContains(const char* benchmark_name) {
+  const char* benchmarks = FLAGS_benchmarks;
+  const size_t target_size = std::strlen(benchmark_name);
+  while (benchmarks != nullptr) {
+    const char* separator = std::strchr(benchmarks, ',');
+    const size_t name_size = separator == nullptr
+                                 ? std::strlen(benchmarks)
+                                 : static_cast<size_t>(separator - benchmarks);
+    if (name_size == target_size &&
+        std::strncmp(benchmarks, benchmark_name, target_size) == 0) {
+      return true;
+    }
+    benchmarks = separator == nullptr ? nullptr : separator + 1;
+  }
+  return false;
+}
+
+static bool MixGraphRequested() {
+  return BenchmarkListContains("mixgraph") ||
+         BenchmarkListContains("mixgraphshard");
+}
+
+static bool ValidateMixGraphFlags() {
+  if (!MixGraphRequested()) {
+    return true;
+  }
+
+  auto fail = [](const char* message) {
+    std::fprintf(stderr, "Invalid MixGraph configuration: %s\n", message);
+    return false;
+  };
+
+  if (FLAGS_num <= 0 || FLAGS_threads <= 0) {
+    return fail("--num and --threads must both be positive");
+  }
+  if (FLAGS_mix_get_ratio < 0.0 || FLAGS_mix_put_ratio < 0.0 ||
+      FLAGS_mix_seek_ratio < 0.0) {
+    return fail("query ratios must be non-negative");
+  }
+  const double ratio_sum = FLAGS_mix_get_ratio + FLAGS_mix_put_ratio +
+                           FLAGS_mix_seek_ratio;
+  if (!std::isfinite(ratio_sum) || ratio_sum <= 0.0) {
+    return fail("the sum of query ratios must be positive and finite");
+  }
+
+  const bool key_dist_a_set = FLAGS_key_dist_a != 0.0;
+  const bool key_dist_b_set = FLAGS_key_dist_b != 0.0;
+  if (key_dist_a_set != key_dist_b_set) {
+    return fail("--key_dist_a and --key_dist_b must be set together");
+  }
+  if (key_dist_a_set &&
+      (FLAGS_key_dist_a <= 0.0 || FLAGS_key_dist_b <= 0.0 ||
+       !std::isfinite(FLAGS_key_dist_a) ||
+       !std::isfinite(FLAGS_key_dist_b))) {
+    return fail("power-distribution parameters must be positive and finite");
+  }
+
+  const uint64_t key_count = static_cast<uint64_t>(FLAGS_num) *
+                             static_cast<uint64_t>(FLAGS_threads);
+  const bool keyrange_model =
+      FLAGS_keyrange_dist_a != 0.0 || FLAGS_keyrange_dist_b != 0.0 ||
+      FLAGS_keyrange_dist_c != 0.0 || FLAGS_keyrange_dist_d != 0.0;
+  if (FLAGS_keyrange_num <= 0 ||
+      static_cast<uint64_t>(FLAGS_keyrange_num) > key_count) {
+    return fail("--keyrange_num must be in [1, --num * --threads]");
+  }
+  if (keyrange_model) {
+    bool has_positive_weight = false;
+    for (int64_t range = FLAGS_keyrange_num; range >= 1; --range) {
+      const double weight =
+          FLAGS_keyrange_dist_a *
+              std::exp(FLAGS_keyrange_dist_b * range) +
+          FLAGS_keyrange_dist_c *
+              std::exp(FLAGS_keyrange_dist_d * range);
+      if (!std::isfinite(weight) || weight < 0.0) {
+        return fail("every key-range weight must be finite and non-negative");
+      }
+      has_positive_weight =
+          has_positive_weight || weight >= std::pow(10.0, -16.0);
+    }
+    if (!has_positive_weight) {
+      return fail("at least one key-range must have positive weight");
+    }
+  }
+
+  if (!std::isfinite(FLAGS_value_theta) ||
+      !std::isfinite(FLAGS_value_k) ||
+      !std::isfinite(FLAGS_value_sigma) || FLAGS_value_sigma <= 0.0 ||
+      !std::isfinite(FLAGS_iter_theta) || !std::isfinite(FLAGS_iter_k) ||
+      !std::isfinite(FLAGS_iter_sigma) || FLAGS_iter_sigma <= 0.0) {
+    return fail(
+        "value and iterator Pareto parameters must be finite, with positive "
+        "sigma values");
+  }
+  if (FLAGS_mix_max_value_size < 10 ||
+      FLAGS_mix_max_value_size >= 1024 * 1024) {
+    return fail("--mix_max_value_size must be in [10, 1048575]");
+  }
+  if (FLAGS_mix_max_scan_len <= 0) {
+    return fail("--mix_max_scan_len must be positive");
+  }
+  if (FLAGS_sine_mix_rate_interval_milliseconds <= 0) {
+    return fail("the sine QPS update interval must be positive");
+  }
+  if (!std::isfinite(FLAGS_sine_mix_rate_noise) ||
+      FLAGS_sine_mix_rate_noise < 0.0 ||
+      FLAGS_sine_mix_rate_noise > 1.0) {
+    return fail("--sine_mix_rate_noise must be in [0, 1]");
+  }
+  if (FLAGS_sine_mix_rate) {
+    if (!std::isfinite(FLAGS_sine_a) || !std::isfinite(FLAGS_sine_b) ||
+        !std::isfinite(FLAGS_sine_c) || !std::isfinite(FLAGS_sine_d)) {
+      return fail("sine QPS parameters must be finite");
+    }
+    if (FLAGS_sine_d - std::abs(FLAGS_sine_a) <= 0.0) {
+      return fail("the base sine QPS curve must remain strictly positive");
+    }
+  }
+  return true;
+}
 namespace TimberSaw {
 
 namespace {
@@ -508,6 +667,7 @@ struct SharedState {
   port::CondVar cv GUARDED_BY(mu);
   port::Mutex mu_1;
   port::CondVar cv_1 GUARDED_BY(mu_1);
+  port::Mutex mix_rate_mu;
   bool batch_ready = false;
   int total GUARDED_BY(mu);
 
@@ -521,8 +681,42 @@ struct SharedState {
   std::atomic<int> num_done;
   bool start GUARDED_BY(mu);
 
+  // Process-wide MixGraph rate state. All worker threads reserve slots from
+  // this single timeline, so sine_d and sine_a describe aggregate QPS rather
+  // than per-thread QPS.
+  uint64_t mix_start_micros;
+  uint64_t mix_last_rate_update_micros;
+  double mix_next_op_micros;
+  double mix_current_qps;
+
+  // Aggregate MixGraph statistics. Each worker publishes its local counters
+  // once at the end to keep the hot loop free of atomic operations.
+  std::atomic<uint64_t> mix_gets;
+  std::atomic<uint64_t> mix_puts;
+  std::atomic<uint64_t> mix_seeks;
+  std::atomic<uint64_t> mix_get_found;
+  std::atomic<uint64_t> mix_seek_found;
+  std::atomic<uint64_t> mix_value_bytes;
+  std::atomic<uint64_t> mix_scanned_keys;
+
   SharedState(int total)
-      : cv(&mu), cv_1(&mu_1), total(total), num_initialized(0), num_done(0), start(false) {}
+      : cv(&mu),
+        cv_1(&mu_1),
+        total(total),
+        num_initialized(0),
+        num_done(0),
+        start(false),
+        mix_start_micros(0),
+        mix_last_rate_update_micros(0),
+        mix_next_op_micros(0.0),
+        mix_current_qps(0.0),
+        mix_gets(0),
+        mix_puts(0),
+        mix_seeks(0),
+        mix_get_found(0),
+        mix_seek_found(0),
+        mix_value_bytes(0),
+        mix_scanned_keys(0) {}
 };
 
 // Per-thread state for concurrent executions of the same benchmark.
@@ -552,6 +746,251 @@ class Benchmark {
   CountComparator count_comparator_;
   int total_thread_count_;
   std::vector<std::string> validation_keys;
+
+  static double SafeUniformUnit(uint64_t random_value, uint64_t range) {
+    assert(range > 0);
+    return (static_cast<double>(random_value % range) + 1.0) /
+           (static_cast<double>(range) + 1.0);
+  }
+
+  static int64_t ParetoCdfInversion(double u, double theta, double k,
+                                    double sigma) {
+    u = std::max(std::numeric_limits<double>::min(),
+                 std::min(u, 1.0));
+    double result;
+    if (k == 0.0) {
+      result = theta - sigma * std::log(u);
+    } else {
+      result = theta + sigma * (std::pow(u, -k) - 1.0) / k;
+    }
+    if (!std::isfinite(result)) {
+      return std::numeric_limits<int64_t>::max();
+    }
+    if (result <= static_cast<double>(std::numeric_limits<int64_t>::min())) {
+      return std::numeric_limits<int64_t>::min();
+    }
+    if (result >= static_cast<double>(std::numeric_limits<int64_t>::max())) {
+      return std::numeric_limits<int64_t>::max();
+    }
+    return static_cast<int64_t>(std::ceil(result));
+  }
+
+  static uint64_t PowerCdfInversion(double u, double a, double b) {
+    const double result = std::pow(u / a, 1.0 / b);
+    if (!std::isfinite(result) || result < 0.0) {
+      return result < 0.0 ? 0 : std::numeric_limits<uint64_t>::max();
+    }
+    if (result >= static_cast<double>(std::numeric_limits<uint64_t>::max())) {
+      return std::numeric_limits<uint64_t>::max();
+    }
+    return static_cast<uint64_t>(std::ceil(result));
+  }
+
+  class QueryDecider {
+   public:
+    void Initiate(const std::vector<double>& input_ratios) {
+      const int range_max = 1000;
+      double sum = 0.0;
+      for (double ratio : input_ratios) {
+        sum += ratio;
+      }
+      range_ = 0;
+      for (double ratio : input_ratios) {
+        range_ += static_cast<int>(
+            std::ceil(range_max * (ratio / sum)));
+        cumulative_types_.push_back(range_);
+      }
+    }
+
+    int GetType(uint64_t random_value) const {
+      assert(range_ > 0);
+      const int position = static_cast<int>(random_value % range_);
+      for (size_t i = 0; i < cumulative_types_.size(); ++i) {
+        if (position < cumulative_types_[i]) {
+          return static_cast<int>(i);
+        }
+      }
+      return 0;
+    }
+
+   private:
+    std::vector<int> cumulative_types_;
+    int range_ = 0;
+  };
+
+  struct KeyrangeUnit {
+    uint64_t keyrange_start;
+    uint64_t keyrange_access;
+  };
+
+  class GenerateTwoTermExpKeys {
+   public:
+    bool Initiate(uint64_t total_keys, int64_t keyrange_num, double dist_a,
+                  double dist_b, double dist_c, double dist_d) {
+      keyrange_num_ = keyrange_num;
+      keyrange_size_ = total_keys / static_cast<uint64_t>(keyrange_num_);
+      if (keyrange_size_ == 0) {
+        return false;
+      }
+
+      uint64_t amplify = 0;
+      uint64_t keyrange_start = 0;
+      for (int64_t range = keyrange_num_; range >= 1; --range) {
+        double probability = dist_a * std::exp(dist_b * range) +
+                             dist_c * std::exp(dist_d * range);
+        if (probability < std::pow(10.0, -16.0)) {
+          probability = 0.0;
+        }
+        if (amplify == 0 && probability > 0.0) {
+          const double scaled = std::floor(1.0 / probability) + 1.0;
+          if (!std::isfinite(scaled) ||
+              scaled >=
+                  static_cast<double>(std::numeric_limits<uint64_t>::max())) {
+            return false;
+          }
+          amplify = static_cast<uint64_t>(scaled);
+        }
+
+        uint64_t access = 0;
+        if (probability > 0.0) {
+          const double scaled_access =
+              std::floor(static_cast<double>(amplify) * probability);
+          if (!std::isfinite(scaled_access) || scaled_access < 0.0 ||
+              scaled_access >=
+                  static_cast<double>(std::numeric_limits<uint64_t>::max())) {
+            return false;
+          }
+          access = static_cast<uint64_t>(scaled_access);
+        }
+        if (access > std::numeric_limits<uint64_t>::max() - keyrange_start) {
+          return false;
+        }
+        keyrange_set_.push_back({keyrange_start, access});
+        keyrange_start += access;
+      }
+      keyrange_rand_max_ = keyrange_start;
+      if (keyrange_rand_max_ == 0) {
+        return false;
+      }
+
+      Random64 location_random(keyrange_rand_max_);
+      for (int64_t index = 0; index < keyrange_num_; ++index) {
+        const uint64_t position =
+            location_random.Next() % static_cast<uint64_t>(keyrange_num_);
+        std::swap(keyrange_set_[index], keyrange_set_[position]);
+      }
+
+      uint64_t offset = 0;
+      for (auto& unit : keyrange_set_) {
+        unit.keyrange_start = offset;
+        offset += unit.keyrange_access;
+      }
+      return true;
+    }
+
+    uint64_t GetKeyID(uint64_t initial_random, double key_dist_a,
+                      double key_dist_b) const {
+      assert(keyrange_rand_max_ > 0);
+      const uint64_t keyrange_random =
+          initial_random % keyrange_rand_max_;
+      size_t start = 0;
+      size_t end = keyrange_set_.size();
+      while (start + 1 < end) {
+        const size_t middle = start + (end - start) / 2;
+        if (keyrange_random < keyrange_set_[middle].keyrange_start) {
+          end = middle;
+        } else {
+          start = middle;
+        }
+      }
+
+      uint64_t key_offset;
+      if (key_dist_a == 0.0 && key_dist_b == 0.0) {
+        key_offset = initial_random % keyrange_size_;
+      } else {
+        const double u = SafeUniformUnit(initial_random, keyrange_size_);
+        const uint64_t key_seed =
+            PowerCdfInversion(u, key_dist_a, key_dist_b);
+        Random64 key_random(key_seed);
+        key_offset = key_random.Next() % keyrange_size_;
+      }
+      return keyrange_size_ * static_cast<uint64_t>(start) + key_offset;
+    }
+
+   private:
+    uint64_t keyrange_rand_max_ = 0;
+    uint64_t keyrange_size_ = 0;
+    int64_t keyrange_num_ = 0;
+    std::vector<KeyrangeUnit> keyrange_set_;
+  };
+
+  static double SineMixRate(double elapsed_seconds) {
+    return FLAGS_sine_a *
+               std::sin(FLAGS_sine_b * elapsed_seconds + FLAGS_sine_c) +
+           FLAGS_sine_d;
+  }
+
+  static double AddMixRateNoise(double original, Random64* random) {
+    if (FLAGS_sine_mix_rate_noise == 0.0) {
+      return original;
+    }
+    const double unit = static_cast<double>(random->Next() >> 11) *
+                        (1.0 / 9007199254740992.0);
+    const double delta = (unit - 0.5) * std::abs(FLAGS_sine_a) *
+                         FLAGS_sine_mix_rate_noise;
+    return std::max(1.0, original + delta);
+  }
+
+  static void ThrottleMixGraph(ThreadState* thread) {
+    if (!FLAGS_sine_mix_rate) {
+      return;
+    }
+
+    uint64_t sleep_micros = 0;
+    {
+      MutexLock lock(&thread->shared->mix_rate_mu);
+      const uint64_t now = g_env->NowMicros();
+      if (thread->shared->mix_start_micros == 0) {
+        thread->shared->mix_start_micros = now;
+        thread->shared->mix_last_rate_update_micros = now;
+        thread->shared->mix_next_op_micros = static_cast<double>(now);
+        thread->shared->mix_current_qps =
+            AddMixRateNoise(SineMixRate(0.0), &thread->rand);
+      }
+
+      const uint64_t update_interval =
+          static_cast<uint64_t>(FLAGS_sine_mix_rate_interval_milliseconds) *
+          1000;
+      if (now - thread->shared->mix_last_rate_update_micros >=
+          update_interval) {
+        const double elapsed_seconds =
+            static_cast<double>(now - thread->shared->mix_start_micros) /
+            1000000.0;
+        thread->shared->mix_current_qps = AddMixRateNoise(
+            SineMixRate(elapsed_seconds), &thread->rand);
+        thread->shared->mix_last_rate_update_micros = now;
+      }
+
+      thread->shared->mix_current_qps =
+          std::max(1.0, thread->shared->mix_current_qps);
+      const double slot =
+          std::max(static_cast<double>(now),
+                   thread->shared->mix_next_op_micros);
+      thread->shared->mix_next_op_micros =
+          slot + 1000000.0 / thread->shared->mix_current_qps;
+      if (slot > static_cast<double>(now)) {
+        sleep_micros = static_cast<uint64_t>(
+            std::ceil(slot - static_cast<double>(now)));
+      }
+    }
+
+    while (sleep_micros > 0) {
+      const int sleep_chunk = static_cast<int>(std::min<uint64_t>(
+          sleep_micros, static_cast<uint64_t>(std::numeric_limits<int>::max())));
+      g_env->SleepForMicroseconds(sleep_chunk);
+      sleep_micros -= static_cast<uint64_t>(sleep_chunk);
+    }
+  }
 
   void PrintHeader() {
     const int kKeySize = 20 + FLAGS_key_prefix;
@@ -781,6 +1220,10 @@ class Benchmark {
         method = &Benchmark::ReadRandom_Sharded;
       } else if (name == Slice("readrandomwriterandom")) {
         method = &Benchmark::ReadRandomWriteRandom;
+      } else if (name == Slice("mixgraph")) {
+        method = &Benchmark::MixGraph;
+      } else if (name == Slice("mixgraphshard")) {
+        method = &Benchmark::MixGraphSharded;
       } else if (name == Slice("readmissing")) {
         method = &Benchmark::ReadMissing;
       } else if (name == Slice("seekrandom")) {
@@ -909,9 +1352,36 @@ class Benchmark {
     fclose(file);
   }
 
+  static void AddMixGraphSummary(const SharedState& shared, Stats* stats) {
+    const uint64_t gets = shared.mix_gets.load();
+    const uint64_t puts = shared.mix_puts.load();
+    const uint64_t seeks = shared.mix_seeks.load();
+    const uint64_t get_found = shared.mix_get_found.load();
+    const uint64_t seek_found = shared.mix_seek_found.load();
+    const uint64_t value_bytes = shared.mix_value_bytes.load();
+    const uint64_t scanned_keys = shared.mix_scanned_keys.load();
+    const double average_value_size =
+        puts == 0 ? 0.0 : static_cast<double>(value_bytes) / puts;
+    const double average_scan_length =
+        seeks == 0 ? 0.0 : static_cast<double>(scanned_keys) / seeks;
+
+    char message[320];
+    std::snprintf(
+        message, sizeof(message),
+        "( Gets:%" PRIu64 " Puts:%" PRIu64 " Seeks:%" PRIu64
+        " GetFound:%" PRIu64 " SeekFound:%" PRIu64
+        " avg_value:%.1f avg_scan:%.1f)",
+        gets, puts, seeks, get_found, seek_found, average_value_size,
+        average_scan_length);
+    stats->AddMessage(message);
+  }
+
   void RunBenchmark(int n, Slice name,
                     void (Benchmark::*method)(ThreadState*)) {
 //    printf("Bechmark start\n");
+// 🌟 新增：清理上次实验留下的验证 Key
+    validation_keys.clear();
+    std::vector<std::string>().swap(validation_keys); // 彻底释放内存容量
     if (method == &Benchmark::WriteRandom || method == &Benchmark::WriteRandomSharded)
       Validation_Write();
 //    if (name.ToString() == "readrandom"){
@@ -974,6 +1444,10 @@ class Benchmark {
 //      t_print->join();
 //      delete t_print;
 //    }
+    if (method == &Benchmark::MixGraph ||
+        method == &Benchmark::MixGraphSharded) {
+      AddMixGraphSummary(shared, &arg[0].thread->stats);
+    }
     for (int i = 1; i < n; i++) {
       arg[0].thread->stats.Merge(arg[i].thread->stats);
     }
@@ -995,6 +1469,7 @@ class Benchmark {
 
     if (method == &Benchmark::ReadRandom || method == &Benchmark::ReadRandom_Sharded)
       Validation_Read();
+    std::vector<std::string>().swap(validation_keys); // 彻底释放内存容量
   }
 
   void Crc32c(ThreadState* thread) {
@@ -1499,6 +1974,150 @@ GenerateKeyFromInt(thread->rand.Next() % (FLAGS_num * FLAGS_threads), &key);
 //    printf("Read average latency is %lu\n", time_elapse/reads_done);
     thread->stats.AddMessage(msg);
   }
+
+  void MixGraph(ThreadState* thread) { DoMixGraph(thread, false); }
+
+  void MixGraphSharded(ThreadState* thread) { DoMixGraph(thread, true); }
+
+  void DoMixGraph(ThreadState* thread, bool use_compute_local_keyspace) {
+    const uint64_t key_count = static_cast<uint64_t>(FLAGS_num) *
+                               static_cast<uint64_t>(FLAGS_threads);
+    uint64_t key_base = 0;
+    if (use_compute_local_keyspace) {
+      const uint64_t compute_index =
+          static_cast<uint64_t>((RDMA_Manager::node_id - 1) / 2);
+      key_base = compute_index * key_count;
+    }
+
+    const bool use_keyrange_model =
+        FLAGS_keyrange_dist_a != 0.0 || FLAGS_keyrange_dist_b != 0.0 ||
+        FLAGS_keyrange_dist_c != 0.0 || FLAGS_keyrange_dist_d != 0.0;
+    const bool use_key_distribution =
+        FLAGS_key_dist_a != 0.0 && FLAGS_key_dist_b != 0.0;
+
+    GenerateTwoTermExpKeys keyrange_generator;
+    if (use_keyrange_model &&
+        !keyrange_generator.Initiate(
+            key_count, FLAGS_keyrange_num, FLAGS_keyrange_dist_a,
+            FLAGS_keyrange_dist_b, FLAGS_keyrange_dist_c,
+            FLAGS_keyrange_dist_d)) {
+      std::fprintf(stderr,
+                   "Unable to initialize the MixGraph key-range model\n");
+      std::exit(1);
+    }
+
+    QueryDecider query_decider;
+    query_decider.Initiate({FLAGS_mix_get_ratio, FLAGS_mix_put_ratio,
+                            FLAGS_mix_seek_ratio});
+
+    ReadOptions read_options;
+    RandomGenerator value_generator;
+    std::string value;
+    std::unique_ptr<const char[]> key_guard;
+    Slice key = AllocateKey(&key_guard);
+    Duration duration(FLAGS_duration, reads_);
+
+    uint64_t gets = 0;
+    uint64_t puts = 0;
+    uint64_t seeks = 0;
+    uint64_t get_found = 0;
+    uint64_t seek_found = 0;
+    uint64_t total_value_bytes = 0;
+    uint64_t total_scanned_keys = 0;
+    int64_t bytes = 0;
+
+    while (!duration.Done(1)) {
+      const uint64_t initial_random = thread->rand.Next();
+      const double distribution_u =
+          SafeUniformUnit(initial_random, key_count);
+
+      uint64_t local_key_id;
+      if (use_keyrange_model) {
+        local_key_id = keyrange_generator.GetKeyID(
+            initial_random, FLAGS_key_dist_a, FLAGS_key_dist_b);
+      } else if (use_key_distribution) {
+        const uint64_t key_seed = PowerCdfInversion(
+            distribution_u, FLAGS_key_dist_a, FLAGS_key_dist_b);
+        Random64 key_random(key_seed);
+        local_key_id = key_random.Next() % key_count;
+      } else {
+        local_key_id = initial_random % key_count;
+      }
+      GenerateKeyFromInt(key_base + local_key_id, &key);
+
+      const int query_type = query_decider.GetType(initial_random);
+      ThrottleMixGraph(thread);
+
+      if (query_type == 0) {
+        ++gets;
+        const Status status = db_->Get(read_options, key, &value);
+        if (status.ok()) {
+          ++get_found;
+          bytes += static_cast<int64_t>(key.size() + value.size());
+        } else if (!status.IsNotFound()) {
+          std::fprintf(stderr, "MixGraph get error: %s\n",
+                       status.ToString().c_str());
+        }
+      } else if (query_type == 1) {
+        ++puts;
+        int64_t value_size = ParetoCdfInversion(
+            distribution_u, FLAGS_value_theta, FLAGS_value_k,
+            FLAGS_value_sigma);
+        value_size = std::max<int64_t>(10, value_size);
+        value_size =
+            std::min<int64_t>(value_size, FLAGS_mix_max_value_size);
+        const Slice generated_value =
+            value_generator.Generate(static_cast<size_t>(value_size));
+        const Status status = db_->Put(write_options_, key, generated_value);
+        if (!status.ok()) {
+          std::fprintf(stderr, "MixGraph put error: %s\n",
+                       status.ToString().c_str());
+          std::exit(1);
+        }
+        total_value_bytes += static_cast<uint64_t>(value_size);
+        bytes += static_cast<int64_t>(key.size()) + value_size;
+      } else {
+        ++seeks;
+        Iterator* iterator = db_->NewIterator(read_options);
+        if (iterator != nullptr) {
+          iterator->Seek(key);
+          if (iterator->Valid() && iterator->key().compare(key) == 0) {
+            ++seek_found;
+          }
+
+          int64_t scan_length = ParetoCdfInversion(
+              distribution_u, FLAGS_iter_theta, FLAGS_iter_k,
+              FLAGS_iter_sigma);
+          scan_length = std::max<int64_t>(0, scan_length);
+          scan_length =
+              std::min<int64_t>(scan_length, FLAGS_mix_max_scan_len);
+          for (int64_t scanned = 0;
+               scanned < scan_length && iterator->Valid(); ++scanned) {
+            bytes += static_cast<int64_t>(iterator->key().size() +
+                                          iterator->value().size());
+            ++total_scanned_keys;
+            iterator->Next();
+          }
+          if (!iterator->status().ok()) {
+            std::fprintf(stderr, "MixGraph iterator error: %s\n",
+                         iterator->status().ToString().c_str());
+          }
+          delete iterator;
+        }
+      }
+      thread->stats.FinishedSingleOp();
+    }
+
+    thread->shared->mix_gets.fetch_add(gets);
+    thread->shared->mix_puts.fetch_add(puts);
+    thread->shared->mix_seeks.fetch_add(seeks);
+    thread->shared->mix_get_found.fetch_add(get_found);
+    thread->shared->mix_seek_found.fetch_add(seek_found);
+    thread->shared->mix_value_bytes.fetch_add(total_value_bytes);
+    thread->shared->mix_scanned_keys.fetch_add(total_scanned_keys);
+    thread->stats.AddBytes(bytes);
+  }
+
   void ReadMissing(ThreadState* thread) {
     ReadOptions options;
     std::string value;
@@ -1764,6 +2383,7 @@ int main(int argc, char** argv) {
   for (int i = 1; i < argc; i++) {
     double d;
     int n;
+    long long ll;
     char junk;
     if (TimberSaw::Slice(argv[i]).starts_with("--benchmarks=")) {
       FLAGS_benchmarks = argv[i] + strlen("--benchmarks=");
@@ -1813,8 +2433,8 @@ int main(int argc, char** argv) {
       FLAGS_block_size = n;
     } else if (sscanf(argv[i], "--key_prefix=%d%c", &n, &junk) == 1) {
       FLAGS_key_prefix = n;
-    } else if (sscanf(argv[i], "--cache_size=%d%c", &n, &junk) == 1) {
-      FLAGS_cache_size = n;
+    } else if (sscanf(argv[i], "--cache_size=%lld%c", &ll, &junk) == 1) {
+      FLAGS_cache_size = static_cast<int64_t>(ll);
     } else if (sscanf(argv[i], "--bloom_bits=%d%c", &n, &junk) == 1) {
       FLAGS_bloom_bits = n;
     } else if (sscanf(argv[i], "--open_files=%d%c", &n, &junk) == 1) {
@@ -1827,12 +2447,75 @@ int main(int argc, char** argv) {
       FLAGS_readwritepercent = n;
     } else if (sscanf(argv[i], "--duration=%d%c", &n, &junk) == 1) {
       FLAGS_duration = n;
+    } else if (sscanf(argv[i], "--keyrange_dist_a=%lf%c", &d, &junk) ==
+               1) {
+      FLAGS_keyrange_dist_a = d;
+    } else if (sscanf(argv[i], "--keyrange_dist_b=%lf%c", &d, &junk) ==
+               1) {
+      FLAGS_keyrange_dist_b = d;
+    } else if (sscanf(argv[i], "--keyrange_dist_c=%lf%c", &d, &junk) ==
+               1) {
+      FLAGS_keyrange_dist_c = d;
+    } else if (sscanf(argv[i], "--keyrange_dist_d=%lf%c", &d, &junk) ==
+               1) {
+      FLAGS_keyrange_dist_d = d;
+    } else if (sscanf(argv[i], "--keyrange_num=%lld%c", &ll, &junk) == 1) {
+      FLAGS_keyrange_num = static_cast<int64_t>(ll);
+    } else if (sscanf(argv[i], "--key_dist_a=%lf%c", &d, &junk) == 1) {
+      FLAGS_key_dist_a = d;
+    } else if (sscanf(argv[i], "--key_dist_b=%lf%c", &d, &junk) == 1) {
+      FLAGS_key_dist_b = d;
+    } else if (sscanf(argv[i], "--value_theta=%lf%c", &d, &junk) == 1) {
+      FLAGS_value_theta = d;
+    } else if (sscanf(argv[i], "--value_k=%lf%c", &d, &junk) == 1) {
+      FLAGS_value_k = d;
+    } else if (sscanf(argv[i], "--value_sigma=%lf%c", &d, &junk) == 1) {
+      FLAGS_value_sigma = d;
+    } else if (sscanf(argv[i], "--iter_theta=%lf%c", &d, &junk) == 1) {
+      FLAGS_iter_theta = d;
+    } else if (sscanf(argv[i], "--iter_k=%lf%c", &d, &junk) == 1) {
+      FLAGS_iter_k = d;
+    } else if (sscanf(argv[i], "--iter_sigma=%lf%c", &d, &junk) == 1) {
+      FLAGS_iter_sigma = d;
+    } else if (sscanf(argv[i], "--mix_get_ratio=%lf%c", &d, &junk) == 1) {
+      FLAGS_mix_get_ratio = d;
+    } else if (sscanf(argv[i], "--mix_put_ratio=%lf%c", &d, &junk) == 1) {
+      FLAGS_mix_put_ratio = d;
+    } else if (sscanf(argv[i], "--mix_seek_ratio=%lf%c", &d, &junk) == 1) {
+      FLAGS_mix_seek_ratio = d;
+    } else if (sscanf(argv[i], "--mix_max_scan_len=%lld%c", &ll, &junk) ==
+               1) {
+      FLAGS_mix_max_scan_len = static_cast<int64_t>(ll);
+    } else if (sscanf(argv[i], "--mix_max_value_size=%lld%c", &ll, &junk) ==
+               1) {
+      FLAGS_mix_max_value_size = static_cast<int64_t>(ll);
+    } else if (sscanf(argv[i], "--sine_mix_rate=%d%c", &n, &junk) == 1 &&
+               (n == 0 || n == 1)) {
+      FLAGS_sine_mix_rate = n;
+    } else if (sscanf(argv[i],
+                      "--sine_mix_rate_interval_milliseconds=%lld%c", &ll,
+                      &junk) == 1) {
+      FLAGS_sine_mix_rate_interval_milliseconds = static_cast<int64_t>(ll);
+    } else if (sscanf(argv[i], "--sine_mix_rate_noise=%lf%c", &d, &junk) ==
+               1) {
+      FLAGS_sine_mix_rate_noise = d;
+    } else if (sscanf(argv[i], "--sine_a=%lf%c", &d, &junk) == 1) {
+      FLAGS_sine_a = d;
+    } else if (sscanf(argv[i], "--sine_b=%lf%c", &d, &junk) == 1) {
+      FLAGS_sine_b = d;
+    } else if (sscanf(argv[i], "--sine_c=%lf%c", &d, &junk) == 1) {
+      FLAGS_sine_c = d;
+    } else if (sscanf(argv[i], "--sine_d=%lf%c", &d, &junk) == 1) {
+      FLAGS_sine_d = d;
     } else if (strncmp(argv[i], "--db=", 5) == 0) {
       FLAGS_db = argv[i] + 5;
     } else {
       std::fprintf(stderr, "Invalid flag '%s'\n", argv[i]);
       std::exit(1);
     }
+  }
+  if (!ValidateMixGraphFlags()) {
+    return 1;
   }
   FLAGS_write_buffer_size = TimberSaw::Options().write_buffer_size;
   FLAGS_max_file_size = TimberSaw::Options().max_file_size;
@@ -1854,5 +2537,7 @@ int main(int argc, char** argv) {
 
   TimberSaw::Benchmark benchmark;
   benchmark.Run();
+  fflush(stdout);
+  // _Exit(0);
   return 0;
 }

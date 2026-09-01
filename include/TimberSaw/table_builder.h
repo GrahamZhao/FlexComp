@@ -15,12 +15,14 @@
 //#include "table/filter_block.h"
 #include "table/full_filter_block.h"
 #include "table/format.h"
+#include "db/version_edit.h"
 //#include "util/coding.h"
 //#include "util/crc32c.h"
 namespace TimberSaw {
 
 //class BlockBuilder;
 class BlockHandle;
+struct RemoteMemTableMetaData;
 //class WritableFile;
 
 enum IO_type {Compact, Flush};
@@ -49,6 +51,10 @@ class TimberSaw_EXPORT TableBuilder {
   // REQUIRES: key is after any previously added key according to comparator.
   // REQUIRES: Finish(), Abandon() have not been called
   virtual void Add(const Slice& key, const Slice& value)=0;
+
+  virtual void AddwithFileNum(const Slice& key, const Slice& value, uint64_t fileNum) {};
+
+  virtual void AddIndex(const Slice& key, const Slice& value) {};
 
   // Advanced operation: flush any buffered key/value pairs to remote memory.
   // Can be used to ensure that two adjacent entries never live in
@@ -81,6 +87,19 @@ class TimberSaw_EXPORT TableBuilder {
   // Size of the file generated so far.  If invoked after a successful
   // Finish() call, returns the size of the final generated file.
   virtual uint64_t FileSize() const=0;
+  virtual Block* IndexBlock() const {};
+  virtual void AbandonBlocks() const {};
+  virtual FullFilterBlockReader* FilterBlock() const {};
+  virtual Status FinishAndGetMeta(Block** safe_index_block, 
+                              FullFilterBlockReader** safe_filter_block) {};
+  // 🌟 专为存算分离设计的“带截胡功能”的新函数
+  virtual void FinishAndGetDataIndexBlock(BlockBuilder* block, BlockHandle* handle,
+                                  CompressionType compressiontype, size_t& block_size,
+                                  Block** safe_index_block) {};
+
+  virtual void FinishAndGetFilterBlock(FullFilterBlockBuilder* block, BlockHandle* handle,
+                               CompressionType compressiontype, size_t& block_size,
+                               FullFilterBlockReader** safe_filter_block) {};
   virtual bool ok() const { return status().ok(); }
   virtual void FinishDataBlock(BlockBuilder* block, BlockHandle* handle,
                        CompressionType compressiontype)=0;
@@ -90,10 +109,12 @@ class TimberSaw_EXPORT TableBuilder {
   virtual void FinishFilterBlock(FullFilterBlockBuilder* block, BlockHandle* handle,
                          CompressionType compressiontype,
                          size_t& block_size)=0;
-  virtual void get_datablocks_map(std::map<uint32_t, ibv_mr*>& map)=0;
-  virtual void get_dataindexblocks_map(std::map<uint32_t, ibv_mr*>& map)=0;
-  virtual void get_filter_map(std::map<uint32_t, ibv_mr*>& map)=0;
+  virtual void get_datablocks_map(std::map<uint64_t, ibv_mr*>& map)=0;
+  virtual void get_dataindexblocks_map(std::map<uint64_t, ibv_mr*>& map)=0;
+  virtual void get_filter_map(std::map<uint64_t, ibv_mr*>& map)=0;
   virtual size_t get_numentries()=0;
+  virtual void SetFileNum(uint64_t file_num) {};
+  virtual void SetBypassRDMA() {};
  protected:
 
 

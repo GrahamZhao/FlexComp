@@ -26,22 +26,22 @@ struct RemoteMemTableMetaData {
   RemoteMemTableMetaData(int side);
   //TOTHINK: the garbage collection of the Remote table is not triggered!
   ~RemoteMemTableMetaData();
-  bool Remote_blocks_deallocate(std::map<uint32_t, ibv_mr*> map,
-                                Chunk_type c_type) {
-    std::map<uint32_t , ibv_mr*>::iterator it;
-//    assert(creator_node_id%2 == 0);
-    for (it = map.begin(); it != map.end(); it++){
+  bool Remote_blocks_deallocate(std::map<uint64_t, ibv_mr*>& map, Chunk_type c_type) {
+    bool all_success = true;
+    for (auto it = map.begin(); it != map.end(); it++) {
       if(!rdma_mg->Deallocate_Remote_RDMA_Slot(
-              it->second->addr, shard_target_node_id, c_type)){
-        return false;
+              it->second->addr, shard_target_node_id, c_type)) {
+        printf("[GC ERROR] Failed to deallocate remote slot %p\n", it->second->addr);
+        all_success = false; // 记录失败，但绝不 return！继续删下一个！
       }
       delete it->second;
     }
-    return true;
+    map.clear(); // 顺手清空
+    return all_success;
   }
   // TODO: sperate the deallocation buffer.
   bool Prepare_Batch_Deallocate(){
-    std::map<uint32_t , ibv_mr*>::iterator it;
+    std::map<uint64_t , ibv_mr*>::iterator it;
     uint64_t* ptr_flush;
     uint64_t* ptr_filter;
 //    assert(remote_dataindex_mrs.size() == 1);
@@ -81,8 +81,8 @@ struct RemoteMemTableMetaData {
     }
     return true;
   }
-  bool Local_blocks_deallocate(std::map<uint32_t , ibv_mr*> map){
-    std::map<uint32_t , ibv_mr*>::iterator it;
+  bool Local_blocks_deallocate(std::map<uint64_t , ibv_mr*> map){
+    std::map<uint64_t , ibv_mr*>::iterator it;
 
     for (it = map.begin(); it != map.end(); it++){
 //      if(!rdma_mg->Deallocate_Local_RDMA_Slot(it->second->addr, "FlushBuffer")){
@@ -107,9 +107,19 @@ struct RemoteMemTableMetaData {
   uint64_t number;
 
   // The uint32_t is the offset within the file.
-  std::map<uint32_t, ibv_mr*> remote_data_mrs;
-  std::map<uint32_t, ibv_mr*> remote_dataindex_mrs;
-  std::map<uint32_t, ibv_mr*> remote_filter_mrs;
+  std::map<uint64_t, ibv_mr*> remote_data_mrs;
+  std::map<uint64_t, ibv_mr*> remote_dataindex_mrs;
+  std::map<uint64_t, ibv_mr*> remote_filter_mrs;
+
+  bool is_virtual = false;
+
+  std::atomic<bool> memory_delegated{false};
+  std::vector<std::shared_ptr<RemoteMemTableMetaData>> parent_metas;
+
+  uint32_t physical_size = 0;
+  uint32_t jump_count = 0; // 🌟 新增：记录逻辑相邻但物理不相邻的跳跃次数
+  uint8_t sub_level_id = 0; // 🌟 新增：记录子层ID
+
   //std::vector<ibv_mr*> remote_data_mrs
   uint64_t file_size;    // File size in bytes
   size_t num_entries;

@@ -23,7 +23,7 @@ class Snapshot;
 // default 8 8  1
 #define RDMA_WRITE_BLOCK  (8*1024*1024ULL)
 
-#define INDEX_BLOCK_BIG (7*1024*1024ULL)
+#define INDEX_BLOCK_BIG (8*1024*1024ULL)
 #define INDEX_BLOCK_SMALL (384*1024ULL)
 #define FILTER_BLOCK  (256*1024ULL)
 #define FILTER_BLOCK_COMPRESSION  (3*1024*1024ULL)
@@ -70,12 +70,12 @@ struct TimberSaw_EXPORT Options {
   // comparator provided to previous open calls on the same DB.
   const Comparator* comparator;
 
-  int max_background_flushes = 4;// 1-1 setup is 8 M-M setup is 8, fixed shard is also 8
+  int max_background_flushes = 8;// 1-1 setup is 8 M-M setup is 8, fixed shard is also 8
 
 
 
-  int max_background_compactions = 12;//
-  int MaxSubcompaction = 12; // 1-1 setup is 12; M-M  12 as well
+  int max_background_compactions = 64;//
+  int MaxSubcompaction = 16; // 1-1 setup is 12; M-M  12 as well
   bool usesubcompaction = true;
   // If true, the database will be created if it is missing.
   bool create_if_missing = true;
@@ -113,7 +113,7 @@ struct TimberSaw_EXPORT Options {
   // the next time the database is opened.
   // before 64MB
   // deprecated: This should be revised as number of key value per memtable.
-  size_t write_buffer_size = 64 * 1024 * 1024;
+  size_t write_buffer_size = 8 * 1024 * 1024;
 #if TABLE_STRATEGY==2
   size_t max_table_cache_size = 4*1024ull*1024ull*1024ull; // in bytes 4GB default
 #else
@@ -187,6 +187,15 @@ struct TimberSaw_EXPORT Options {
   int bloom_bits = 10;
 
   std::vector<std::pair<Slice,Slice>>* ShardInfo = nullptr;// [Lower bound, upper bound)
+  std::vector<std::pair<std::string,std::string>>* StringShardInfo = nullptr;// [Lower bound, upper bound)
+  int tiering_max_level = 0; // 0 means no default tiering
+  // 物理垃圾占比阈值 (默认 40%)。
+  // 当组内的 (物理大小 - 逻辑大小) / 物理大小 超过此值时，触发物理对齐。
+  double garbage_ratio_threshold = 0.40;
+
+  // 物理跨文件跳转次数阈值 (默认 100万次)。
+  // 当组内的 Scan 物理退化跳跃次数总和超过此值时，触发物理对齐以拯救读性能。
+  uint64_t jump_count_threshold = 1000000;
 };
 
 // Options that control read operations

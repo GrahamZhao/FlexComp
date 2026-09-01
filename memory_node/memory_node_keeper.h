@@ -39,6 +39,7 @@ class Memory_Node_Keeper {
   static void RPC_Compaction_Dispatch(void* thread_args);
   static void RPC_Garbage_Collection_Dispatch(void* thread_args);
   static void Persistence_Dispatch(void* thread_args);
+  static void RPC_Data_Alignment_Dispatch(void* thread_args);
 //  void BackgroundCompaction(void* p);
   void CleanupCompaction(CompactionState* compact);
   void PersistSSTables(void* arg);
@@ -51,6 +52,11 @@ class Memory_Node_Keeper {
                          std::string& client_ip, uint8_t target_node_id);
   Status DoCompactionWork(CompactionState* compact, std::string& client_ip);
   void ProcessKeyValueCompaction(SubcompactionState* sub_compact);
+  Status DoDataAlignmentWork(
+    RemoteMemTableMetaData* virtual_meta, 
+    Slice index_slice, 
+    Slice filter_slice,
+    RemoteMemTableMetaData* physical_meta);
   Status DoCompactionWorkWithSubcompaction(CompactionState* compact,
                                            std::string& client_ip);
   Status OpenCompactionOutputFile(SubcompactionState* compact);
@@ -203,6 +209,8 @@ class Memory_Node_Keeper {
   void sst_garbage_collection(void* arg);
 
   void sst_compaction_handler(void* arg);
+
+  void data_alignment_handler(void* arg);
 
   void qp_reset_handler(RDMA_Request* request, std::string& client_ip,
                         int socket_fd, uint8_t target_node_id);

@@ -35,9 +35,19 @@ void UnrefHandle_cq(void* ptr) {
 }
 void Destroy_mr(void* ptr) {
   if (ptr == nullptr) return;
-  auto target_add = (char*)((ibv_mr*)ptr)->addr;
-  ibv_dereg_mr((ibv_mr*)ptr);
-  delete target_add;
+  
+  ibv_mr* mr = static_cast<ibv_mr*>(ptr);
+  char* target_add = static_cast<char*>(mr->addr);
+  
+  // 1. 先注销 RDMA 资源
+  ibv_dereg_mr(mr);
+  
+  // 2. 🌟 关键修正：使用 delete[] 匹配之前的 new char[]
+  delete[] target_add; 
+  
+  // 💡 提示：不要在此处 delete mr; 
+  // 因为 ibv_mr 结构体本身是 libibverbs 在 ibv_reg_mr 时分配的，
+  // ibv_dereg_mr 内部会自动处理它的销毁。
 }
 template<typename T>
 void General_Destroy(void* ptr){
@@ -93,7 +103,7 @@ RDMA_Manager::RDMA_Manager(config_t config, size_t remote_block_size)
   //Initialize a message memory pool
   Mempool_initialize(Message,
                      std::max(sizeof(RDMA_Request), sizeof(RDMA_Reply)), 32*std::max(sizeof(RDMA_Request), sizeof(RDMA_Reply)));
-  Mempool_initialize(Version_edit, 1024 * 1024, 32*1024*1024);
+  Mempool_initialize(Version_edit, 4 * 1024 * 1024, 32*1024*1024);
 
 }
 /******************************************************************************
@@ -108,127 +118,135 @@ RDMA_Manager::RDMA_Manager(config_t config, size_t remote_block_size)
 * Cleanup and deallocate all resources used for RDMA
 ******************************************************************************/
 RDMA_Manager::~RDMA_Manager() {
-  printf("RDMA_manager: CPU utilization is %Lf\n", rpter.getCurrentValue());
-  if (!res->qp_map.empty())
-    for (auto it = res->qp_map.begin(); it != res->qp_map.end(); it++) {
-      if (ibv_destroy_qp(it->second)) {
-        fprintf(stderr, "failed to destroy QP\n");
-      }
-    }
-  printf("RDMA Manager get destroyed\n");
-  if (!local_mem_pool.empty()) {
-    for (ibv_mr* p : local_mem_pool) {
-      ibv_dereg_mr(p);
-      //       local buffer is registered on this machine need deregistering.
-      delete (char*)p->addr;
-    }
-    //    local_mem_pool.clear();
-  }
-  for(auto iter : dealloc_mr){
-    for(auto iter1 : *iter.second){
-      ibv_dereg_mr(iter1.second);
-    }
-    delete iter.second;
+    printf("RDMA_manager: CPU utilization is %Lf\n", rpter.getCurrentValue());
 
-    //The mr will be deleted in the end.
-  }
-  if (!remote_mem_pool.empty()) {
-    for (auto p : remote_mem_pool) {
-      delete p;  // remote buffer is not registered on this machine so just delete the structure
-    }
-    remote_mem_pool.clear();
-  }
-  if (!res->cq_map.empty())
-    for (auto it = res->cq_map.begin(); it != res->cq_map.end(); it++) {
-      if (ibv_destroy_cq(it->second.first)) {
-        fprintf(stderr, "failed to destroy CQ\n");
-      }else{
-        delete it->second.first;
-      }
-      if (it->second.second!= nullptr && ibv_destroy_cq(it->second.second)){
-        fprintf(stderr, "failed to destroy CQ\n");
-      }else{
-        delete it->second.second;
-      }
-    }
-  if (!res->qp_map.empty())
-    for (auto it = res->qp_map.begin(); it != res->qp_map.end(); it++) {
-      if (ibv_destroy_qp(it->second)) {
-        fprintf(stderr, "failed to destroy QP\n");
-      }else{
-        delete it->second;
-      }
-
-    }
-  if (!res->qp_main_connection_info.empty()){
-    for(auto it = res->qp_main_connection_info.begin(); it != res->qp_main_connection_info.end(); it++){
-      delete it->second;
-    }
-  }
-  if (res->pd)
-    if (ibv_dealloc_pd(res->pd)) {
-      fprintf(stderr, "failed to deallocate PD\n");
+    // 1. 销毁所有 QP（Queue Pairs）
+    // 🌟 修正：只调用驱动销毁函数，绝对不要 delete it->second！
+    if (!res->qp_map.empty()) {
+        for (auto it = res->qp_map.begin(); it != res->qp_map.end(); it++) {
+            if (it->second != nullptr) {
+                if (ibv_destroy_qp(it->second)) {
+                    fprintf(stderr, "failed to destroy QP\n");
+                }
+            }
+        }
     }
 
-  if (res->ib_ctx)
-    if (ibv_close_device(res->ib_ctx)) {
-      fprintf(stderr, "failed to close device context\n");
-    }
-  if (!res->sock_map.empty())
-    for (auto it = res->sock_map.begin(); it != res->sock_map.end(); it++) {
-      if (close(it->second)) {
-        fprintf(stderr, "failed to close socket\n");
-      }
-    }
-  for (auto pool : name_to_mem_pool) {
-    for(auto iter : pool.second){
-      delete iter.second;
-    }
-  }
-  for(auto iter : Remote_Mem_Bitmap){
-    for(auto iter1 : *iter.second){
-      for(auto iter2 : *iter1.second){
-      delete iter2.second;
-      }
-      delete iter1.second;
-    }
-    delete iter.second;
-  }
-  delete res;
-  for(auto iter :qp_local_write_flush ){
-    delete iter.second;
-  }
-  for(auto iter :local_write_flush_qp_info ){
-    delete iter.second;
-  }
-  for(auto iter :qp_local_write_compact ){
-    delete iter.second;
-  }
-  for(auto iter :cq_local_write_compact ){
-    delete iter.second;
-  }
-  for(auto iter :local_write_compact_qp_info ){
-    delete iter.second;
-  }
-  for(auto iter :qp_local_read ){
-    delete iter.second;
-  }
-  for(auto iter :cq_local_read ){
-    delete iter.second;
-  }
-  for(auto iter :local_read_qp_info ){
-    delete iter.second;
-  }
-  for(auto iter : deallocation_buffers){
-    delete iter.second;
-  }
-  for(auto iter : dealloc_mtx){
-    delete iter.second;
-  }
-  for(auto iter : dealloc_cv){
-    delete iter.second;
-  }
+    printf("RDMA Manager get destroyed\n");
 
+    // 2. 销毁本地内存池物理内存
+    // 🌟 保留：因为 Allocate_Local_RDMA_Slot 用的是 new char[]，所以这里必须 delete[]
+    if (!local_mem_pool.empty()) {
+        for (ibv_mr* p : local_mem_pool) {
+            if (p != nullptr) {
+                ibv_dereg_mr(p); // 先解注册
+                delete[] (char*)p->addr; // 🌟 匹配 new char[]
+                // 注意：p 本身通常在下方的 local_mem_pool 清理中处理，或者这里单独 delete p;
+            }
+        }
+    }
+
+    // 3. 销毁元数据 MR 结构体
+    for(auto iter : dealloc_mr) {
+        if (iter.second != nullptr) {
+            for(auto iter1 : *iter.second) {
+                if (iter1.second != nullptr) ibv_dereg_mr(iter1.second);
+            }
+            delete iter.second; // 匹配 new std::map
+        }
+    }
+
+    // 4. 销毁远程内存池结构体（远程内存由 MN 释放，CN 只删结构体）
+    if (!remote_mem_pool.empty()) {
+        for (auto p : remote_mem_pool) {
+            delete p; // 匹配 new ibv_mr
+        }
+        remote_mem_pool.clear();
+    }
+
+    // 5. 销毁所有 CQ（Completion Queues）
+    // 🌟 修正：只调用 ibv_destroy_cq，不要手动 delete it->second.first！
+    if (!res->cq_map.empty()) {
+        for (auto it = res->cq_map.begin(); it != res->cq_map.end(); it++) {
+            if (it->second.first != nullptr) {
+                ibv_destroy_cq(it->second.first);
+            }
+            if (it->second.second != nullptr) {
+                ibv_destroy_cq(it->second.second);
+            }
+        }
+    }
+
+    // 6. 销毁其他连接信息结构体
+    if (!res->qp_main_connection_info.empty()){
+        for(auto it = res->qp_main_connection_info.begin(); it != res->qp_main_connection_info.end(); it++){
+            delete it->second; // 匹配 new 出来的 info 结构体
+        }
+    }
+
+    // 7. 销毁 PD（Protection Domain）和 Context
+    if (res->pd) {
+        if (ibv_dealloc_pd(res->pd)) {
+            fprintf(stderr, "failed to deallocate PD\n");
+        }
+    }
+
+    if (res->ib_ctx) {
+        if (ibv_close_device(res->ib_ctx)) {
+            fprintf(stderr, "failed to close device context\n");
+        }
+    }
+
+    // 8. 关闭 Sockets
+    if (!res->sock_map.empty()) {
+        for (auto it = res->sock_map.begin(); it != res->sock_map.end(); it++) {
+            if (it->second > 0) close(it->second);
+        }
+    }
+
+    // 9. 清理所有 Bitmap 和 Pool 的辅助对象
+    // 🌟 这些是你 new 出来的 Chunk_Manager 等对象，必须 delete
+    for (auto& pool : name_to_mem_pool) {
+        for(auto& iter : pool.second) {
+            delete iter.second; // 匹配 new Chunk_Manager
+        }
+    }
+
+    for(auto& iter : Remote_Mem_Bitmap) {
+        if (iter.second != nullptr) {
+            for(auto& iter1 : *iter.second) {
+                if (iter1.second != nullptr) {
+                    for(auto& iter2 : *iter1.second) {
+                        delete iter2.second;
+                    }
+                    delete iter1.second;
+                }
+            }
+            delete iter.second;
+        }
+    }
+
+    // 10. 清理残留的各种指针 Map
+    auto delete_map_values = [](auto& target_map) {
+        for(auto& iter : target_map) {
+            if (iter.second) delete iter.second;
+        }
+    };
+
+    delete_map_values(qp_local_write_flush);
+    delete_map_values(local_write_flush_qp_info);
+    delete_map_values(qp_local_write_compact);
+    delete_map_values(cq_local_write_compact);
+    delete_map_values(local_write_compact_qp_info);
+    delete_map_values(qp_local_read);
+    delete_map_values(cq_local_read);
+    delete_map_values(local_read_qp_info);
+    delete_map_values(deallocation_buffers);
+    delete_map_values(dealloc_mtx);
+    delete_map_values(dealloc_cv);
+
+    // 最后删除资源大结构体
+    delete res;
 }
 bool RDMA_Manager::poll_reply_buffer(RDMA_Reply* rdma_reply) {
   volatile bool* check_byte = &(rdma_reply->received);
@@ -238,7 +256,7 @@ bool RDMA_Manager::poll_reply_buffer(RDMA_Reply* rdma_reply) {
     asm volatile ("sfence\n" : : );
     asm volatile ("lfence\n" : : );
     asm volatile ("mfence\n" : : );
-    std::fprintf(stderr, "Polling reply buffer\r");
+    // std::fprintf(stderr, "Polling reply buffer\r");
     std::fflush(stderr);
 //    counter++;
 //    if (counter == 1000000){
@@ -840,6 +858,7 @@ bool RDMA_Manager::Local_Memory_Register(char** p2buffpointer,
   if (node_id%2 == 1 || pre_allocated_pool.empty()){
 
     *p2buffpointer = new char[size];
+    // *p2buffpointer = (char*)hugePageAlloc(size);
     if (!*p2buffpointer) {
       fprintf(stderr, "failed to malloc bytes to memory buffer\n");
       return false;
@@ -1005,6 +1024,7 @@ bool RDMA_Manager::Preregister_Memory(int gb_number) {
     std::fprintf(stderr, "Pre allocate registered memory %d GB %30s\r", i, "");
     std::fflush(stderr);
     char* buff_pointer = new char[size];
+    // char* buff_pointer = (char*)hugePageAlloc(size);
     if (!buff_pointer) {
       fprintf(stderr, "failed to malloc bytes to memory buffer\n");
       return false;
@@ -1223,17 +1243,21 @@ int RDMA_Manager::resources_create() {
   }
   fprintf(stdout, "found %d device(s)\n", num_devices);
   /* search for the specific device we want to work with */
-  for (i = 0; i < num_devices; i++) {
-    if (!rdma_config.dev_name) {
-      rdma_config.dev_name = strdup(ibv_get_device_name(dev_list[i]));
-      fprintf(stdout, "device not specified, using first one found: %s\n",
-              rdma_config.dev_name);
-    }
-    if (!strcmp(ibv_get_device_name(dev_list[i]), rdma_config.dev_name)) {
-      ib_dev = dev_list[i];
-      break;
-    }
-  }
+  rdma_config.dev_name = strdup(ibv_get_device_name(dev_list[1]));
+  fprintf(stdout, "device specified, using:%s\n",rdma_config.dev_name);
+  if (!strcmp(ibv_get_device_name(dev_list[1]), rdma_config.dev_name)) ib_dev = dev_list[1];
+
+  // for (i = 0; i < num_devices; i++) {
+  //   if (!rdma_config.dev_name) {
+  //     rdma_config.dev_name = strdup(ibv_get_device_name(dev_list[i]));
+  //     fprintf(stdout, "device not specified, using first one found: %s\n",
+  //             rdma_config.dev_name);
+  //   }
+  //   if (!strcmp(ibv_get_device_name(dev_list[i]), rdma_config.dev_name)) {
+  //     ib_dev = dev_list[i];
+  //     break;
+  //   }
+  // }
   /* if the device wasn't found in host */
   if (!ib_dev) {
     fprintf(stderr, "IB device %s wasn't found\n", rdma_config.dev_name);
@@ -1402,13 +1426,33 @@ bool RDMA_Manager::Get_Remote_qp_Info_Then_Connect(uint8_t target_node_id) {
 void RDMA_Manager::sync_with_computes_Cside() {
   char temp_receive[2];
   char temp_send[] = "Q";
+  const uint64_t round = compute_sync_cside_round.fetch_add(1) + 1;
   auto start = std::chrono::high_resolution_clock::now();
-  //Node 0 is the coordinator server
-  sock_sync_data(res->sock_map[0], 1, temp_send,
-                 temp_receive);
+  // Node 0 is the coordinator server.
+  printf("[CN sync] node %u entering barrier round %" PRIu64 "\n",
+         static_cast<unsigned>(node_id), round);
+  fflush(stdout);
+
+  int rc = sock_sync_data(res->sock_map[0], 1, temp_send, temp_receive);
+  if (rc) {
+    fprintf(stderr,
+            "[CN sync] node %u barrier round %" PRIu64
+            " failed while waiting for coordinator reply, rc=%d\n",
+            static_cast<unsigned>(node_id), round, rc);
+    fflush(stderr);
+  } else {
+    printf("[CN sync] node %u coordinator released barrier round %" PRIu64 "\n",
+           static_cast<unsigned>(node_id), round);
+    fflush(stdout);
+  }
+
   auto stop = std::chrono::high_resolution_clock::now();
-  auto duration = std::chrono::duration_cast<std::chrono::nanoseconds>(stop - start);
-  printf("sync wait time is %ld\n", duration.count());
+  auto duration =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(stop - start);
+  printf("[CN sync] node %u barrier round %" PRIu64 " wait_ns=%" PRIu64 "\n",
+         static_cast<unsigned>(node_id), round,
+         static_cast<uint64_t>(duration.count()));
+  fflush(stdout);
 }
 ibv_mr* RDMA_Manager::Get_local_read_mr() {
   ibv_mr* ret;
@@ -1425,63 +1469,104 @@ ibv_mr* RDMA_Manager::Get_local_read_mr() {
 }
 void RDMA_Manager::sync_with_computes_Mside() {
   char buffer[100];
-  int number_of_ready = 0;
-  uint64_t rc = 0;
+  const size_t expected_nodes = compute_nodes.size();
 
-  int consecutive_miss_receive_data = 0;
-  while (1){
-    for(auto iter : res->sock_map){
-      rc =read(iter.second, buffer, 100);
-      if(rc != 0){
-        number_of_ready++;
-        if (number_of_ready == compute_nodes.size()){
-          //TODO: answer back.
-          printf("compute node sync number is %d", number_of_ready );
-          broadcast_to_computes();
-          number_of_ready = 0;
-        }
-        rc = 0;
-        consecutive_miss_receive_data = 0;
-      }else{
-        consecutive_miss_receive_data++;
-        if(consecutive_miss_receive_data < 256){
-          continue;
-        }
-        if(consecutive_miss_receive_data < 512){
-          usleep(16);
+  if (expected_nodes == 0) {
+    printf("[MN sync] coordinator sync thread exiting because no compute nodes are configured\n");
+    fflush(stdout);
+    return;
+  }
 
-          continue ;
-        }
-        if(consecutive_miss_receive_data < 1024){
-          usleep(256);
+  printf("[MN sync] coordinator sync thread started, expecting %zu compute nodes\n",
+         expected_nodes);
+  fflush(stdout);
 
-          continue;
-        }else if (consecutive_miss_receive_data < 8192){
-          usleep(1024);
-          continue;
-        }else{
-//          printf("CPU utilization is %Lf\n", rpter.getCurrentValue());
-          sleep(2);
-          continue;
-        }
+  while (true) {
+    const uint64_t round = compute_sync_mside_round.fetch_add(1) + 1;
+    int number_of_ready = 0;
+    int consecutive_miss_receive_data = 0;
+    std::map<uint8_t, bool> is_ready;
+    bool round_complete = false;
 
-      }
+    for (const auto& iter : res->sock_map) {
+      is_ready.insert({iter.first, false});
     }
 
+    printf("[MN sync] barrier round %" PRIu64
+           " waiting for %zu compute nodes across %zu sockets\n",
+           round, expected_nodes, res->sock_map.size());
+    fflush(stdout);
+
+    while (!round_complete) {
+      for (auto iter : res->sock_map) {
+        if (is_ready[iter.first]) {
+          continue;
+        }
+
+        ssize_t rc = read(iter.second, buffer, sizeof(buffer));
+
+        if (rc > 0) {
+          number_of_ready++;
+          is_ready[iter.first] = true;
+          consecutive_miss_receive_data = 0;
+
+          printf("[MN sync] barrier round %" PRIu64
+                 " received %zd byte(s) from compute node %u (%d/%zu ready)\n",
+                 round, rc, static_cast<unsigned>(iter.first), number_of_ready,
+                 expected_nodes);
+          fflush(stdout);
+
+          if (number_of_ready == static_cast<int>(expected_nodes)) {
+            printf("[MN sync] barrier round %" PRIu64
+                   " all compute nodes are ready, broadcasting release\n",
+                   round);
+            fflush(stdout);
+            broadcast_to_computes();
+            printf("[MN sync] barrier round %" PRIu64 " release broadcast finished\n",
+                   round);
+            fflush(stdout);
+            round_complete = true;
+            break;
+          }
+          continue;
+        }
+
+        consecutive_miss_receive_data++;
+        if (consecutive_miss_receive_data < 256) {
+          continue;
+        }
+        if (consecutive_miss_receive_data < 512) {
+          usleep(16);
+          continue;
+        }
+        if (consecutive_miss_receive_data < 1024) {
+          usleep(256);
+          continue;
+        }
+        if (consecutive_miss_receive_data < 8192) {
+          usleep(1024);
+          continue;
+        }
+        sleep(2);
+      }
+    }
   }
-
-
 }
 void RDMA_Manager::broadcast_to_computes(){
-  int rc = 0;
-  int read_bytes = 0;
-  int total_read_bytes = 0;
   char local_data[] = "Q";
-  for(auto iter : res->sock_map){
-    rc = write(iter.second, local_data, 1);
-    assert(rc = 1);
+  for (auto iter : res->sock_map) {
+    int rc = write(iter.second, local_data, 1);
+    if (rc != 1) {
+      fprintf(stderr,
+              "[MN sync] failed to release compute node %u, write rc=%d\n",
+              static_cast<unsigned>(iter.first), rc);
+      fflush(stderr);
+      assert(rc == 1);
+    }
+    printf("[MN sync] released compute node %u\n",
+           static_cast<unsigned>(iter.first));
+    fflush(stdout);
   }
-
 }
 
 
@@ -2066,21 +2151,28 @@ int RDMA_Manager::RDMA_Read(ibv_mr* remote_mr, ibv_mr* local_mr,
 //      fprintf(stdout, "RDMA Read Request was posted, OPCODE is %d\n", sr.opcode);
   //  }
   if (poll_num != 0) {
-    ibv_wc* wc = new ibv_wc[poll_num]();
-    //  auto start = std::chrono::high_resolution_clock::now();
-    //  while(std::chrono::high_resolution_clock::now
-    //  ()-start < std::chrono::nanoseconds(msg_size+200000));
+    // 🌟 核心修复 2：栈上分配，彻底干掉 new/delete 引发的全局内存锁！
+    // 既然 poll_num 通常是 1，我们直接在栈上开辟一个小数组。
+    const int MAX_POLL = 16; 
+    assert(poll_num <= MAX_POLL); // 防御性检查
+    ibv_wc wc_array[MAX_POLL];
+    memset(wc_array, 0, sizeof(ibv_wc) * poll_num);
+
     auto start = std::chrono::high_resolution_clock::now();
-    rc = poll_completion(wc, poll_num, qp_type, true, target_node_id);
+    
+    // 传入我们刚在栈上创建的数组指针
+    rc = poll_completion(wc_array, poll_num, qp_type, true, target_node_id);
+    
     auto end = std::chrono::high_resolution_clock::now();
     auto duration = std::chrono::duration_cast<std::chrono::nanoseconds>(end - start);
-    // std::printf("Poll completion (Read) time elapse is %zu\n",  duration.count());
+    
     if (rc != 0) {
       std::cout << "RDMA Read Failed" << std::endl;
       std::cout << "q id is" << qp_type << std::endl;
-      fprintf(stdout, "QP number=0x%x\n", res->qp_map[target_node_id]->qp_num);
+      // 注意：请确保你的 res 指针在这里是安全的
+      // fprintf(stdout, "QP number=0x%x\n", res->qp_map[target_node_id]->qp_num);
     }
-    delete[] wc;
+    // 🌟 绝对不要再写 delete[] wc; 了！函数退出时栈内存瞬间自动释放！
   }
   ibv_wc wc;
 //#ifdef GETANALYSIS
@@ -2729,7 +2821,7 @@ int RDMA_Manager::poll_completion(ibv_wc* wc_p, int num_entries,
   /* poll the completion for a while before giving up of doing it .. */
   // gettimeofday(&cur_time, NULL);
   // start_time_msec = (cur_time.tv_sec * 1000) + (cur_time.tv_usec / 1000);
-  std::shared_lock<std::shared_mutex> l(qp_cq_map_mutex);
+  // std::shared_lock<std::shared_mutex> l(qp_cq_map_mutex);
   if (qp_type == "write_local_flush"){
     cq = (ibv_cq*)cq_local_write_flush.at(target_node_id)->Get();
     assert(cq != nullptr);
@@ -2753,13 +2845,24 @@ int RDMA_Manager::poll_completion(ibv_wc* wc_p, int num_entries,
       cq = res->cq_map.at(target_node_id).second;
     assert(cq != nullptr);
   }
-  l.unlock();
+  // l.unlock();
+  uint64_t poll_spin_count = 0;
   do {
     poll_result = ibv_poll_cq(cq, num_entries, &wc_p[poll_num]);
     if (poll_result < 0)
       break;
     else
       poll_num = poll_num + poll_result;
+    // 🌟 核心修复 3B：硬件级防卡死指令！
+    // 🌟 纯汇编级防卡死指令，不需要任何头文件！
+    if (poll_num < num_entries) {
+        __asm__ __volatile__("pause"); 
+    }
+    // 🌟 加这个防死循环探针：自旋 1 亿次还没结果，说明网卡层面已经不返回了！
+    if (++poll_spin_count % 100000000 == 0) {
+        printf("⚠️ [RDMA ALARM] Polling CQ for qp_type [%s] is taking forever! Spin count: %lu. Possible RDMA HW deadlock!\n", 
+                qp_type.c_str(), poll_spin_count);
+    }
     /*gettimeofday(&cur_time, NULL);
     cur_time_msec = (cur_time.tv_sec * 1000) + (cur_time.tv_usec / 1000);*/
   } while (poll_num < num_entries);  // && ((cur_time_msec - start_time_msec) < MAX_POLL_CQ_TIMEOUT));
@@ -3369,6 +3472,8 @@ bool RDMA_Manager::Deallocate_Remote_RDMA_Slot(void* p, uint8_t target_node_id,
   Bitmap = Remote_Mem_Bitmap.at(c_type)->at(target_node_id);
   auto mr_iter = Bitmap->upper_bound(p);
   if (mr_iter == Bitmap->begin()) {
+    // 🌟 监控点 2：地址根本不在这个 Bitmap 里！
+    printf("[Bitmap Debug] FATAL: Addr %p is smaller than all addresses in MN %d's Bitmap! (Target MN wrong?)\n", p, target_node_id);
     return false;
   } else if (mr_iter == Bitmap->end()) {
     mr_iter--;
@@ -3382,8 +3487,10 @@ bool RDMA_Manager::Deallocate_Remote_RDMA_Slot(void* p, uint8_t target_node_id,
       assert(status);
       return status;
     }
-    else
+    else {
+      printf("[Bitmap Debug] FATAL: Addr %p offset out of bounds! (End)\n", p);
       return false;
+    }
   } else {
     mr_iter--;
     size_t buff_offset =
@@ -3396,6 +3503,7 @@ bool RDMA_Manager::Deallocate_Remote_RDMA_Slot(void* p, uint8_t target_node_id,
       assert(status);
       return status;
     }else{
+      printf("[Bitmap Debug] FATAL: Addr %p offset out of bounds! (Middle)\n", p);
       return false;
     }
 

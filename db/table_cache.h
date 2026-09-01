@@ -9,6 +9,7 @@
 
 #include "db/dbformat.h"
 #include "db/version_edit.h"
+#include <atomic>
 #include <cstdint>
 #include <string>
 //#include <table/table_memoryside.h>
@@ -52,6 +53,24 @@ class TableCache {
   Iterator* NewIterator(const ReadOptions& options,
                         const std::shared_ptr<RemoteMemTableMetaData>& remote_table,
                         Table** tableptr = nullptr);
+
+  // zqy
+  Iterator* NewIndexIterator(const ReadOptions& options,
+                        const std::shared_ptr<RemoteMemTableMetaData>& remote_table,
+                        Table** tableptr = nullptr);
+  // 获取 Table 实体并同时带出缓存 Handle
+  Table* GetTableAndHandle(const std::shared_ptr<RemoteMemTableMetaData>& meta, Cache::Handle** handle);
+
+  // 安全释放缓存 Handle
+  void ReleaseHandle(Cache::Handle* handle);
+
+  // 新增：清洗过期的虚拟表
+  void PurgeObsoleteFiles(const std::set<uint64_t>& live_files);
+  // 登记花名册
+  // 新增：记录所有曾经创建过、还没被彻底销毁的 Table 花名册
+  std::mutex roster_mtx_;
+  std::set<uint64_t> table_roster_;
+
 //#ifdef BYTEADDRESSABLE
 //  Iterator* NewSEQIterator(const ReadOptions& options,
 //                        std::shared_ptr<RemoteMemTableMetaData> remote_table,
@@ -86,6 +105,9 @@ class TableCache {
              void* arg,
              void (*handle_result)(void*, const Slice&, const Slice&));
 
+  // Remove an obsolete cached table and detach its accounting exactly once.
+  void RetireObsoleteFile(uint64_t file_number);
+
   // Evict any entry for the specified file number
   void Evict(uint64_t file_number, uint8_t creator_node_id);
   double CheckUtilizaitonOfCache(){
@@ -106,6 +128,19 @@ class TableCache {
     double capacity = static_cast<double>(cache_->GetCapacity())/TABLE_CACHE_SCALING_FACTOR;
     return (capacity - usage)/1024.0;
   }
+#ifdef DMTREE_MEMORY_USAGE
+  uint64_t EntryCount() const {
+    return entry_count_.load(std::memory_order_relaxed);
+  }
+  uint64_t TotalLocalBytes() const {
+    return local_bytes_.load(std::memory_order_relaxed);
+  }
+#else
+  uint64_t EntryCount() const { return 0; }
+  uint64_t TotalLocalBytes() const { return 0; }
+#endif
+  size_t TotalCharge() const { return cache_->TotalCharge(); }
+  Status InsertVirtualTable(Table* table);
  private:
   Status FindTable(const std::shared_ptr<RemoteMemTableMetaData>& Remote_memtable_meta,
                    Cache::Handle** handle);
@@ -116,6 +151,10 @@ class TableCache {
   const std::string dbname_;
   const Options& options_;
   Cache* cache_;
+#ifdef DMTREE_MEMORY_USAGE
+  std::atomic<uint64_t> entry_count_{0};
+  std::atomic<uint64_t> local_bytes_{0};
+#endif
   std::mutex hash_mtx[32];
 };
 

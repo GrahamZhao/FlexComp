@@ -96,6 +96,7 @@ class TimberSaw_EXPORT DB {
   // Caller should delete the iterator when it is no longer needed.
   // The returned iterator should be deleted before this db is deleted.
   virtual Iterator* NewIterator(const ReadOptions& options) = 0;
+  virtual Iterator* NewIterator(const ReadOptions& options, const Slice& key) = 0;
 //#ifdef BYTEADDRESSABLE
 //  //Sequential access iterator for byteaddressable iterator, only
 //  // support forward direction now.

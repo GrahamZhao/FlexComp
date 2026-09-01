@@ -25,6 +25,7 @@ class DBImpl_Sharding : public DB {
   Status Get(const ReadOptions& options, const Slice& key,
              std::string* value) override;
   Iterator* NewIterator(const ReadOptions& options) override;
+  Iterator* NewIterator(const ReadOptions& options, const Slice& key) override;
 //#ifdef BYTEADDRESSABLE
 //  Iterator* NewSEQIterator(const ReadOptions& options) override;
 //#endif

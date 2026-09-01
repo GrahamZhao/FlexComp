@@ -267,6 +267,7 @@ Status Table_Memory_Side::InternalGet(const ReadOptions& options, const Slice& k
                                           const Slice&)) {
   Status s;
   FullFilterBlockReader* filter = rep->filter;
+  printf("table_memory_side.cpp: InternalGet\n");
   if (filter != nullptr && !filter->KeyMayMatch(ExtractUserKey(k))) {
     // Not found
 #ifdef PROCESSANALYSIS

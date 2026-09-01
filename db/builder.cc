@@ -47,6 +47,7 @@ Status BuildTable(const std::string& dbname, Env* env, const Options& options,
 
     if (s.ok()) {
       // Verify that the table is usable
+      std::cout << "Builder: " << std::endl;
       Iterator* it = table_cache->NewIterator(ReadOptions(), meta);
       s = it->status();
 #ifndef NDEBUG

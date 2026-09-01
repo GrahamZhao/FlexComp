@@ -275,6 +275,132 @@ void TwoLevelFileIterator::InitDataBlock() {
 
 
 }  // namespace
+
+// zqy
+TwoLevelIndexIterator::TwoLevelIndexIterator(Version::LevelFileNumIterator* index_iter,
+                                                 FileFunction file_function, void* arg,
+                                   const ReadOptions& options)
+    : file_function_(file_function),
+      arg_(arg),
+      options_(options),
+      index_iter_(index_iter),
+      data_iter_(nullptr) {}
+
+TwoLevelIndexIterator::~TwoLevelIndexIterator() {
+    DEBUG_arg("TWOLevelFileIterator destructing, this pointer is %p\n", this);
+};
+
+void TwoLevelIndexIterator::Seek(const Slice& target) {
+  index_iter_.Seek(target);
+// zqy
+//   InitDataBlock();
+//   if (data_iter_.iter() != nullptr ) {
+// //    assert(data_iter_.iter() != nullptr);
+//     data_iter_.Seek(target);
+// //    valid_ = true;
+//   }
+//   SkipEmptyDataBlocksForward();
+}
+
+void TwoLevelIndexIterator::SeekToFirst() {
+  index_iter_.SeekToFirst();
+  InitDataBlock();
+  if (data_iter_.iter() != nullptr ) {
+//    assert(data_iter_.iter() != nullptr );
+    data_iter_.SeekToFirst();
+//    valid_ = true;
+  } else{
+    assert(false);
+  }
+  SkipEmptyDataBlocksForward();
+  assert(key().size() >0);
+}
+
+void TwoLevelIndexIterator::SeekToLast() {
+  index_iter_.SeekToLast();
+  InitDataBlock();
+  // valid_ means data_iter_.iter() != nullpt
+  //TODO: replace all the data_iter_.iter() != nullptr as valid_
+  if (data_iter_.iter() != nullptr ){
+//    assert(data_iter_.iter() != nullptr  );
+    data_iter_.SeekToLast();
+//    valid_ = true;
+  }
+  SkipEmptyDataBlocksBackward();
+}
+
+void TwoLevelIndexIterator::Next() {
+  assert(Valid());
+  data_iter_.Next();
+  SkipEmptyDataBlocksForward();
+}
+
+void TwoLevelIndexIterator::Prev() {
+  assert(Valid());
+  data_iter_.Prev();
+  SkipEmptyDataBlocksBackward();
+}
+
+void TwoLevelIndexIterator::SkipEmptyDataBlocksForward() {
+  while (data_iter_.iter() == nullptr || !data_iter_.Valid()) {
+    // Move to next block
+    if (!index_iter_.Valid()) {
+      SetDataIterator(nullptr);
+      DEBUG("index block becomes invalid\n");
+//      valid_ = false;
+      return;
+    }
+    DEBUG_arg("two level file iterator index iterator move forward. the data iter to be replaced is %p\n", data_iter_.iter());
+    index_iter_.Next();
+    InitDataBlock();
+    if (data_iter_.iter() != nullptr ) data_iter_.SeekToFirst();
+  }
+}
+
+void TwoLevelIndexIterator::SkipEmptyDataBlocksBackward() {
+  while (data_iter_.iter() == nullptr || !data_iter_.Valid()) {
+    // Move to next block
+    if (!index_iter_.Valid()) {
+      // set as nullptr?
+      SetDataIterator(nullptr);
+//      valid_ = false;
+      return;
+    }
+    index_iter_.Prev();
+    InitDataBlock();
+    if (data_iter_.iter() != nullptr ) data_iter_.SeekToLast();
+  }
+}
+
+void TwoLevelIndexIterator::SetDataIterator(Iterator* data_iter) {
+  if (data_iter_.iter() != nullptr) SaveError(data_iter_.status());
+  data_iter_.Set(data_iter);
+}
+
+void TwoLevelIndexIterator::InitDataBlock() {
+  if (!index_iter_.Valid()) {
+    // Not set the iter as nullptr when reaching the end,
+    // why not?
+    SetDataIterator(nullptr);
+    DEBUG_arg("TwoLevelIndexIterator Index block invalid at initing the data block, this pointer: %p\n", this);
+
+//    valid_ = false;
+  } else {
+    std::shared_ptr<RemoteMemTableMetaData> remote_table = index_iter_.value();
+    if (data_iter_.iter() != nullptr  && remote_table == this_remote_table) {
+      // data_iter_ is already constructed with this iterator, so
+      // no need to change anything
+    } else {
+      Iterator* iter = (*file_function_)(arg_, options_, remote_table);
+      this_remote_table = remote_table;
+      SetDataIterator(iter);
+//      valid_ = true;
+    }
+  }
+
+
+}  // namespace
+
 Iterator* NewTwoLevelIterator(Iterator* index_iter,
                               BlockFunction block_function, void* arg,
                               const ReadOptions& options) {
@@ -284,6 +410,13 @@ Iterator* NewTwoLevelFileIterator(Version::LevelFileNumIterator* index_iter,
                                   FileFunction file_function, void* arg,
                               const ReadOptions& options) {
   return new TwoLevelFileIterator(index_iter, file_function, arg, options);
+}
+
+// zqy
+Iterator* NewTwoLevelIndexIterator(Version::LevelFileNumIterator* index_iter,
+                                  FileFunction file_function, void* arg,
+                              const ReadOptions& options) {
+  return new TwoLevelIndexIterator(index_iter, file_function, arg, options);
 }
 
 }  // namespace TimberSaw
