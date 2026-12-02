@@ -23,7 +23,8 @@ Options::Options() : comparator(BytewiseComparator()), env(Env::Default()) {
       env->rdma_mg->Mempool_initialize(FilterChunk, FILTER_BLOCK, FILTER_BLOCK*256);
 
     }
-    env->rdma_mg->Mempool_initialize(FlushBuffer, RDMA_WRITE_BLOCK, RDMA_WRITE_BLOCK*256);
+    env->rdma_mg->Mempool_initialize(FlushBuffer, RDMA_WRITE_BLOCK,
+                                     RDMA_WRITE_POOL_SIZE);
 //    env->rdma_mg->Mempool_initialize(FlushBuffer, RDMA_WRITE_BLOCK, 0);
 //    env->rdma_mg->Mempool_initialize(std::string("Prefetch"),
 //                                     RDMA_WRITE_BLOCK);

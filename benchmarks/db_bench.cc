@@ -1,3 +1,4 @@
+#include "util/flexcomp_stats.h"
 // Copyright (c) 2011 The LevelDB Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
@@ -9,6 +10,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -661,6 +663,112 @@ class Stats {
   }
 };
 
+// Request-service latency histogram used only by MixGraph. Throttling and
+// workload-generation time are deliberately excluded: a sample starts
+// immediately before DB::Get/DB::Put/NewIterator and ends when that top-level
+// operation (including a Seek scan) has completed.
+//
+// The first 10 ms use 100 ns buckets so the common case has the same 0.1 us
+// resolution as ycsbc. Latencies from 10 ms to 1 s use 1 ms buckets, followed
+// by one overflow bucket. The exact sum and maximum are tracked separately, so
+// the average and maximum remain accurate even for overflow samples.
+class MixGraphLatencyHistogram {
+ private:
+  static constexpr uint64_t kFineBucketWidthNs = 100;
+  static constexpr uint64_t kFineLimitNs = 10ULL * 1000 * 1000;
+  static constexpr uint64_t kCoarseBucketWidthNs = 1000ULL * 1000;
+  static constexpr uint64_t kCoarseLimitNs = 1000ULL * 1000 * 1000;
+  static constexpr size_t kFineBucketCount =
+      kFineLimitNs / kFineBucketWidthNs;
+  static constexpr size_t kCoarseBucketCount =
+      (kCoarseLimitNs - kFineLimitNs) / kCoarseBucketWidthNs;
+  static constexpr size_t kOverflowBucket =
+      kFineBucketCount + kCoarseBucketCount;
+  static constexpr size_t kBucketCount = kOverflowBucket + 1;
+
+  std::vector<uint64_t> buckets_;
+  uint64_t sample_count_;
+  long double total_latency_ns_;
+  uint64_t max_latency_ns_;
+
+ public:
+  MixGraphLatencyHistogram()
+      : buckets_(kBucketCount, 0),
+        sample_count_(0),
+        total_latency_ns_(0.0),
+        max_latency_ns_(0) {}
+
+  void Add(uint64_t latency_ns) {
+    size_t bucket;
+    if (latency_ns < kFineLimitNs) {
+      bucket = static_cast<size_t>(latency_ns / kFineBucketWidthNs);
+    } else if (latency_ns < kCoarseLimitNs) {
+      bucket = kFineBucketCount + static_cast<size_t>(
+          (latency_ns - kFineLimitNs) / kCoarseBucketWidthNs);
+    } else {
+      bucket = kOverflowBucket;
+    }
+    ++buckets_[bucket];
+    ++sample_count_;
+    total_latency_ns_ += static_cast<long double>(latency_ns);
+    max_latency_ns_ = std::max(max_latency_ns_, latency_ns);
+  }
+
+  void Merge(const MixGraphLatencyHistogram& other) {
+    for (size_t i = 0; i < kBucketCount; ++i) {
+      buckets_[i] += other.buckets_[i];
+    }
+    sample_count_ += other.sample_count_;
+    total_latency_ns_ += other.total_latency_ns_;
+    max_latency_ns_ = std::max(max_latency_ns_, other.max_latency_ns_);
+  }
+
+  uint64_t SampleCount() const { return sample_count_; }
+
+  double AverageMicros() const {
+    if (sample_count_ == 0) {
+      return 0.0;
+    }
+    return static_cast<double>(total_latency_ns_ / sample_count_ / 1000.0L);
+  }
+
+  double MaxMicros() const {
+    return static_cast<double>(max_latency_ns_) / 1000.0;
+  }
+
+  double PercentileMicros(double percentile) const {
+    if (sample_count_ == 0) {
+      return 0.0;
+    }
+    uint64_t target = static_cast<uint64_t>(
+        std::ceil(percentile * static_cast<double>(sample_count_)));
+    target = std::max<uint64_t>(target, 1);
+
+    uint64_t cumulative = 0;
+    for (size_t bucket = 0; bucket < kBucketCount; ++bucket) {
+      cumulative += buckets_[bucket];
+      if (cumulative < target) {
+        continue;
+      }
+      if (bucket < kFineBucketCount) {
+        return (static_cast<double>(bucket) + 0.5) *
+               static_cast<double>(kFineBucketWidthNs) / 1000.0;
+      }
+      if (bucket < kOverflowBucket) {
+        const size_t coarse_bucket = bucket - kFineBucketCount;
+        return (static_cast<double>(kFineLimitNs) +
+                (static_cast<double>(coarse_bucket) + 0.5) *
+                    static_cast<double>(kCoarseBucketWidthNs)) /
+               1000.0;
+      }
+      // The overflow bucket has no upper boundary. Returning the exact maximum
+      // is conservative and avoids pretending to have precision above 1 s.
+      return MaxMicros();
+    }
+    return MaxMicros();
+  }
+};
+
 // State shared by all concurrent executions of the same benchmark.
 struct SharedState {
   port::Mutex mu;
@@ -668,6 +776,7 @@ struct SharedState {
   port::Mutex mu_1;
   port::CondVar cv_1 GUARDED_BY(mu_1);
   port::Mutex mix_rate_mu;
+  port::Mutex mix_latency_mu;
   bool batch_ready = false;
   int total GUARDED_BY(mu);
 
@@ -698,6 +807,7 @@ struct SharedState {
   std::atomic<uint64_t> mix_seek_found;
   std::atomic<uint64_t> mix_value_bytes;
   std::atomic<uint64_t> mix_scanned_keys;
+  MixGraphLatencyHistogram mix_latency;
 
   SharedState(int total)
       : cv(&mu),
@@ -1292,6 +1402,16 @@ class Benchmark {
 
       }
     }
+    // Keep faster compute nodes connected until every node has completed the
+    // full benchmark list.  Without this final reusable barrier, a fast node
+    // can exit while another node is still running; the memory-node heartbeat
+    // then posts to the disconnected main QP and terminates the shared Server,
+    // which in turn causes transport retry errors on the remaining client.
+    std::fprintf(stdout, "Waiting at final compute-node barrier\n");
+    std::fflush(stdout);
+    rdma_mg->sync_with_computes_Cside(true);
+    std::fprintf(stdout, "Final compute-node barrier completed\n");
+    std::fflush(stdout);
 //    Validation_Read();
   }
 
@@ -1376,6 +1496,20 @@ class Benchmark {
     stats->AddMessage(message);
   }
 
+  static void ReportMixGraphLatency(const SharedState& shared) {
+    const MixGraphLatencyHistogram& latency = shared.mix_latency;
+    std::fprintf(stdout,
+                 "Stage [MIXGRAPH] | Latency Samples: %" PRIu64
+                 " | Max: %.4f us\n",
+                 latency.SampleCount(), latency.MaxMicros());
+    std::fprintf(stdout, "Stage [MIXGRAPH] | Avg Latency: %.4f us\n",
+                 latency.AverageMicros());
+    std::fprintf(stdout,
+                 "Stage [MIXGRAPH] | Tail Latency | P99: %.4f us\n",
+                 latency.PercentileMicros(0.99));
+    std::fflush(stdout);
+  }
+
   void RunBenchmark(int n, Slice name,
                     void (Benchmark::*method)(ThreadState*)) {
 //    printf("Bechmark start\n");
@@ -1452,6 +1586,10 @@ class Benchmark {
       arg[0].thread->stats.Merge(arg[i].thread->stats);
     }
     arg[0].thread->stats.Report(name);
+    if (method == &Benchmark::MixGraph ||
+        method == &Benchmark::MixGraphSharded) {
+      ReportMixGraphLatency(shared);
+    }
     if (FLAGS_comparisons) {
       fprintf(stdout, "Comparisons: %zu\n", count_comparator_.comparisons());
       count_comparator_.reset();
@@ -2025,6 +2163,7 @@ GenerateKeyFromInt(thread->rand.Next() % (FLAGS_num * FLAGS_threads), &key);
     uint64_t total_value_bytes = 0;
     uint64_t total_scanned_keys = 0;
     int64_t bytes = 0;
+    MixGraphLatencyHistogram latency;
 
     while (!duration.Done(1)) {
       const uint64_t initial_random = thread->rand.Next();
@@ -2050,7 +2189,12 @@ GenerateKeyFromInt(thread->rand.Next() % (FLAGS_num * FLAGS_threads), &key);
 
       if (query_type == 0) {
         ++gets;
+        const auto request_start = std::chrono::steady_clock::now();
         const Status status = db_->Get(read_options, key, &value);
+        const auto request_finish = std::chrono::steady_clock::now();
+        const auto latency_ns = std::chrono::duration_cast<
+            std::chrono::nanoseconds>(request_finish - request_start).count();
+        latency.Add(static_cast<uint64_t>(latency_ns));
         if (status.ok()) {
           ++get_found;
           bytes += static_cast<int64_t>(key.size() + value.size());
@@ -2068,7 +2212,12 @@ GenerateKeyFromInt(thread->rand.Next() % (FLAGS_num * FLAGS_threads), &key);
             std::min<int64_t>(value_size, FLAGS_mix_max_value_size);
         const Slice generated_value =
             value_generator.Generate(static_cast<size_t>(value_size));
+        const auto request_start = std::chrono::steady_clock::now();
         const Status status = db_->Put(write_options_, key, generated_value);
+        const auto request_finish = std::chrono::steady_clock::now();
+        const auto latency_ns = std::chrono::duration_cast<
+            std::chrono::nanoseconds>(request_finish - request_start).count();
+        latency.Add(static_cast<uint64_t>(latency_ns));
         if (!status.ok()) {
           std::fprintf(stderr, "MixGraph put error: %s\n",
                        status.ToString().c_str());
@@ -2078,6 +2227,14 @@ GenerateKeyFromInt(thread->rand.Next() % (FLAGS_num * FLAGS_threads), &key);
         bytes += static_cast<int64_t>(key.size()) + value_size;
       } else {
         ++seeks;
+        int64_t scan_length = ParetoCdfInversion(
+            distribution_u, FLAGS_iter_theta, FLAGS_iter_k,
+            FLAGS_iter_sigma);
+        scan_length = std::max<int64_t>(0, scan_length);
+        scan_length =
+            std::min<int64_t>(scan_length, FLAGS_mix_max_scan_len);
+
+        const auto request_start = std::chrono::steady_clock::now();
         Iterator* iterator = db_->NewIterator(read_options);
         if (iterator != nullptr) {
           iterator->Seek(key);
@@ -2085,12 +2242,6 @@ GenerateKeyFromInt(thread->rand.Next() % (FLAGS_num * FLAGS_threads), &key);
             ++seek_found;
           }
 
-          int64_t scan_length = ParetoCdfInversion(
-              distribution_u, FLAGS_iter_theta, FLAGS_iter_k,
-              FLAGS_iter_sigma);
-          scan_length = std::max<int64_t>(0, scan_length);
-          scan_length =
-              std::min<int64_t>(scan_length, FLAGS_mix_max_scan_len);
           for (int64_t scanned = 0;
                scanned < scan_length && iterator->Valid(); ++scanned) {
             bytes += static_cast<int64_t>(iterator->key().size() +
@@ -2104,6 +2255,10 @@ GenerateKeyFromInt(thread->rand.Next() % (FLAGS_num * FLAGS_threads), &key);
           }
           delete iterator;
         }
+        const auto request_finish = std::chrono::steady_clock::now();
+        const auto latency_ns = std::chrono::duration_cast<
+            std::chrono::nanoseconds>(request_finish - request_start).count();
+        latency.Add(static_cast<uint64_t>(latency_ns));
       }
       thread->stats.FinishedSingleOp();
     }
@@ -2115,6 +2270,10 @@ GenerateKeyFromInt(thread->rand.Next() % (FLAGS_num * FLAGS_threads), &key);
     thread->shared->mix_seek_found.fetch_add(seek_found);
     thread->shared->mix_value_bytes.fetch_add(total_value_bytes);
     thread->shared->mix_scanned_keys.fetch_add(total_scanned_keys);
+    {
+      MutexLock lock(&thread->shared->mix_latency_mu);
+      thread->shared->mix_latency.Merge(latency);
+    }
     thread->stats.AddBytes(bytes);
   }
 
@@ -2536,7 +2695,9 @@ int main(int argc, char** argv) {
   }
 
   TimberSaw::Benchmark benchmark;
+  TimberSaw::FlexCompStats::Get().PrintSnapshot(TimberSaw::RDMA_Manager::node_id);
   benchmark.Run();
+  TimberSaw::FlexCompStats::Get().PrintSnapshot(TimberSaw::RDMA_Manager::node_id);
   fflush(stdout);
   // _Exit(0);
   return 0;

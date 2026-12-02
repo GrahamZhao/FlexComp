@@ -40,11 +40,6 @@ MemTable::~MemTable() {
 
 }
 
-void MemTable::MarkMemoryDelegated() {
-  if (sstable) { 
-    sstable->memory_delegated.store(true, std::memory_order_release);
-  }
-}
 
 size_t MemTable::ApproximateMemoryUsage() { return arena_.ApproximateMemoryUsage(); }
 

@@ -69,6 +69,10 @@ class DBIter : public Iterator {
     assert(valid_);
     return (direction_ == kForward) ? iter_->value() : saved_value_;
   }
+  size_t value_size_hint() const override {
+    assert(valid_);
+    return (direction_ == kForward) ? iter_->value_size_hint() : saved_value_.size();
+  }
   Status status() const override {
     if (status_.ok()) {
       return iter_->status();
@@ -122,7 +126,15 @@ class DBIter : public Iterator {
 inline bool DBIter::ParseKey(ParsedInternalKey* ikey) {
   Slice k = iter_->key();
 
-  size_t bytes_read = k.size() + iter_->value().size();
+  // Read sampling must not materialize values during forward Seek/Next.
+  // Lazy data iterators provide the exact byte length from their index handle.
+  const size_t value_bytes = iter_->value_size_hint();
+  const Status hint_status = iter_->status();
+  if (!hint_status.ok()) {
+    status_ = hint_status;
+    return false;
+  }
+  size_t bytes_read = k.size() + value_bytes;
   while (bytes_until_read_sampling_ < bytes_read) {
     bytes_until_read_sampling_ += RandomCompactionPeriod();
     db_->RecordReadSample(k);
@@ -203,6 +215,11 @@ void DBIter::FindNextUserEntry(bool skipping, std::string* skip) {
           }
           break;
       }
+    } else if (!status_.ok()) {
+      // A bad size hint can invalidate a lazy child; do not advance it.
+      valid_ = false;
+      saved_key_.clear();
+      return;
     }
     iter_->Next();
   } while (iter_->Valid());

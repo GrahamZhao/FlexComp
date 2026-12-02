@@ -1,4 +1,8 @@
+#include "util/scan_rdma_stats.h"
+#include <cerrno>
 #include <fstream>
+#include <sstream>
+#include <limits>
 #include <util/rdma.h>
 #include <numa.h>
 #include "TimberSaw/env.h"
@@ -86,6 +90,13 @@ RDMA_Manager::RDMA_Manager(config_t config, size_t remote_block_size)
 {
   //  assert(read_block_size <table_size);
   res = new resources();
+  const auto gc_env=[](const char* name,uint64_t fallback) {
+    const char* value=std::getenv(name);return value ? std::strtoull(value,nullptr,10)*(1ull<<30) : fallback;
+  };
+  space_gc_high_bytes_=gc_env("FLEXCOMP_GC_HIGH_WATER_GIB",space_gc_high_bytes_);
+  space_gc_low_bytes_=gc_env("FLEXCOMP_GC_LOW_WATER_GIB",space_gc_low_bytes_);
+  space_gc_budget_bytes_=gc_env("FLEXCOMP_GC_WORKING_BUDGET_GIB",space_gc_budget_bytes_);
+  if(!(space_gc_low_bytes_<space_gc_high_bytes_ && space_gc_high_bytes_<space_gc_budget_bytes_))std::abort();
 //  std::string ipString();
 //  struct in_addr inaddr{};
 //  char buf[INET_ADDRSTRLEN];
@@ -754,7 +765,6 @@ void RDMA_Manager::remote_cpu_util_heart_beater_receiver(
 //    uint8_t check_byte = request->content.ive.check_byte;
   server_cpu_percent.at(target_node_id)->store(request->content.cpu_info.cpu_util);
 //  remote_compaction_issued.at(target_node_id_)->store(false);
-  DEBUG_arg("Recieve the cpu utilization %f\n", request->content.cpu_info.cpu_util);
   delete request;
 
 }
@@ -969,9 +979,9 @@ void RDMA_Manager::Memory_Deallocation_RPC(uint8_t target_node_id,
   asm volatile ("sfence\n" : : );
   asm volatile ("lfence\n" : : );
   asm volatile ("mfence\n" : : );
-  post_send<RDMA_Request>(&send_mr, target_node_id, std::string("main"));
   ibv_wc wc[2] = {};
-  if (poll_completion(wc, 1, std::string("main"), true, target_node_id)){
+  if (post_send_and_poll<RDMA_Request>(
+          &send_mr, target_node_id, std::string("main"), wc, 1)) {
     fprintf(stderr, "failed to poll send for edit version edit sync\n");
     return;
   }
@@ -1423,14 +1433,15 @@ bool RDMA_Manager::Get_Remote_qp_Info_Then_Connect(uint8_t target_node_id) {
   compute_message_handling_thread(qp_type, target_node_id);
   return false;
 }
-void RDMA_Manager::sync_with_computes_Cside() {
+void RDMA_Manager::sync_with_computes_Cside(bool final_round) {
   char temp_receive[2];
-  char temp_send[] = "Q";
+  char temp_send[2] = {final_round ? 'F' : 'Q', '\0'};
   const uint64_t round = compute_sync_cside_round.fetch_add(1) + 1;
   auto start = std::chrono::high_resolution_clock::now();
   // Node 0 is the coordinator server.
-  printf("[CN sync] node %u entering barrier round %" PRIu64 "\n",
-         static_cast<unsigned>(node_id), round);
+  printf("[CN sync] node %u entering %s barrier round %" PRIu64 "\n",
+         static_cast<unsigned>(node_id), final_round ? "final" : "regular",
+         round);
   fflush(stdout);
 
   int rc = sock_sync_data(res->sock_map[0], 1, temp_send, temp_receive);
@@ -1484,6 +1495,7 @@ void RDMA_Manager::sync_with_computes_Mside() {
   while (true) {
     const uint64_t round = compute_sync_mside_round.fetch_add(1) + 1;
     int number_of_ready = 0;
+    int number_of_final = 0;
     int consecutive_miss_receive_data = 0;
     std::map<uint8_t, bool> is_ready;
     bool round_complete = false;
@@ -1506,17 +1518,58 @@ void RDMA_Manager::sync_with_computes_Mside() {
         ssize_t rc = read(iter.second, buffer, sizeof(buffer));
 
         if (rc > 0) {
+          const char signal = buffer[0];
+          if (signal != 'Q' && signal != 'F') {
+            fprintf(stderr,
+                    "[MN sync] barrier round %" PRIu64
+                    " received invalid signal 0x%02x from compute node %u\n",
+                    round, static_cast<unsigned char>(signal),
+                    static_cast<unsigned>(iter.first));
+            fflush(stderr);
+            _exit(EXIT_FAILURE);
+          }
+          if (signal == 'F') {
+            number_of_final++;
+          }
           number_of_ready++;
           is_ready[iter.first] = true;
           consecutive_miss_receive_data = 0;
 
           printf("[MN sync] barrier round %" PRIu64
-                 " received %zd byte(s) from compute node %u (%d/%zu ready)\n",
-                 round, rc, static_cast<unsigned>(iter.first), number_of_ready,
+                 " received %s signal from compute node %u (%d/%zu ready)\n",
+                 round, signal == 'F' ? "final" : "regular",
+                 static_cast<unsigned>(iter.first), number_of_ready,
                  expected_nodes);
           fflush(stdout);
 
           if (number_of_ready == static_cast<int>(expected_nodes)) {
+            if (number_of_final != 0 &&
+                number_of_final != static_cast<int>(expected_nodes)) {
+              fprintf(stderr,
+                      "[MN sync] barrier round %" PRIu64
+                      " mixed regular/final signals (%d/%zu final); refusing "
+                      "to release an inconsistent benchmark lifecycle\n",
+                      round, number_of_final, expected_nodes);
+              fflush(stderr);
+              _exit(EXIT_FAILURE);
+            }
+
+            const bool final_barrier =
+                number_of_final == static_cast<int>(expected_nodes);
+            if (final_barrier) {
+              printf("[MN sync] final barrier round %" PRIu64
+                     " stopping CPU heartbeat before client release\n",
+                     round);
+              fflush(stdout);
+              {
+                std::lock_guard<std::mutex> heartbeat_lock(
+                    cpu_heartbeat_lifecycle_mutex);
+                cpu_heartbeat_stop.store(true, std::memory_order_release);
+              }
+              printf("[MN sync] CPU heartbeat stopped and drained\n");
+              fflush(stdout);
+            }
+
             printf("[MN sync] barrier round %" PRIu64
                    " all compute nodes are ready, broadcasting release\n",
                    round);
@@ -1525,6 +1578,12 @@ void RDMA_Manager::sync_with_computes_Mside() {
             printf("[MN sync] barrier round %" PRIu64 " release broadcast finished\n",
                    round);
             fflush(stdout);
+            if (final_barrier) {
+              printf("[MN sync] final compute barrier completed; coordinator "
+                     "sync thread exiting\n");
+              fflush(stdout);
+              return;
+            }
             round_complete = true;
             break;
           }
@@ -2053,14 +2112,24 @@ int RDMA_Manager::sock_sync_data(int sock, int xfer_size, char* local_data,
             rc);
   else
     rc = 0;
-  printf("total bytes: %d\n", xfer_size);
   while (!rc && total_read_bytes < xfer_size) {
-    read_bytes = read(sock, remote_data, xfer_size);
-    printf("read byte: %d", read_bytes);
-    if (read_bytes > 0)
+    read_bytes = read(sock, remote_data + total_read_bytes,
+                      xfer_size - total_read_bytes);
+    if (read_bytes > 0) {
       total_read_bytes += read_bytes;
-    else
-      rc = read_bytes;
+    } else if (read_bytes == 0) {
+      fprintf(stderr,
+              "\033[31m[err]\033[0m Peer closed socket during sock_sync_data "
+              "after %d/%d bytes\n",
+              total_read_bytes, xfer_size);
+      rc = -1;
+    } else if (errno != EINTR) {
+      fprintf(stderr,
+              "\033[31m[err]\033[0m Failed reading data during sock_sync_data: "
+              "%s (%d/%d bytes)\n",
+              strerror(errno), total_read_bytes, xfer_size);
+      rc = -1;
+    }
   }
 //  fprintf(stdout, "The data which has been read through is %s size is %d\n",
 //          remote_data, read_bytes);
@@ -2069,6 +2138,120 @@ int RDMA_Manager::sock_sync_data(int sock, int xfer_size, char* local_data,
 /******************************************************************************
 End of socket operations
 ******************************************************************************/
+
+uint64_t RDMA_Manager::TrackRdmaWrite(RDMAWriteMetadata* metadata) {
+  uint64_t wr_id = next_rdma_wr_id_.fetch_add(1, std::memory_order_relaxed);
+  if (wr_id == 0) {
+    wr_id = next_rdma_wr_id_.fetch_add(1, std::memory_order_relaxed);
+  }
+  metadata->wr_id = wr_id;
+  std::lock_guard<std::mutex> lock(rdma_write_metadata_mutex_);
+  rdma_write_metadata_[wr_id] = *metadata;
+  return wr_id;
+}
+
+void RDMA_Manager::CompleteRdmaWrite(uint64_t wr_id) {
+  if (wr_id == 0) return;
+  std::lock_guard<std::mutex> lock(rdma_write_metadata_mutex_);
+  rdma_write_metadata_.erase(wr_id);
+}
+
+bool RDMA_Manager::ResolveRemoteMRBounds(uint64_t remote_addr, uint32_t rkey,
+                                         uint8_t target_node_id,
+                                         uint64_t* mr_base,
+                                         size_t* mr_length) {
+  std::shared_lock<std::shared_mutex> lock(remote_mem_mutex);
+  for (const auto& pool : Remote_Mem_Bitmap) {
+    if (pool.second == nullptr) continue;
+    auto target = pool.second->find(target_node_id);
+    if (target == pool.second->end() || target->second == nullptr) continue;
+    for (const auto& region : *target->second) {
+      const ibv_mr* mr = region.second == nullptr
+                             ? nullptr
+                             : region.second->get_mr_ori();
+      if (mr == nullptr || mr->rkey != rkey) continue;
+      const uint64_t base = reinterpret_cast<uint64_t>(mr->addr);
+      if (mr->length > std::numeric_limits<uint64_t>::max() - base) continue;
+      const uint64_t end = base + mr->length;
+      if (remote_addr >= base && remote_addr < end) {
+        *mr_base = base;
+        *mr_length = mr->length;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+void RDMA_Manager::ValidateRdmaWrite(const RDMAWriteMetadata& metadata,
+                                     const ibv_mr* local_mr) {
+  const uint64_t max_address = std::numeric_limits<uint64_t>::max();
+  const bool invalid_local_mr =
+      local_mr == nullptr || local_mr->addr == nullptr || local_mr->lkey == 0 ||
+      metadata.msg_size > local_mr->length;
+  const bool invalid_remote_range =
+      metadata.rkey == 0 || metadata.mr_length == 0 ||
+      metadata.msg_size > metadata.mr_length ||
+      metadata.remote_addr < metadata.mr_base ||
+      metadata.mr_length > max_address - metadata.mr_base ||
+      metadata.msg_size > max_address - metadata.remote_addr ||
+      metadata.remote_addr + metadata.msg_size >
+          metadata.mr_base + metadata.mr_length;
+  if (invalid_local_mr || invalid_remote_range) {
+    AbortRdmaFailure(invalid_local_mr ? "pre-post local MR validation"
+                                     : "pre-post remote MR validation",
+                     metadata.qp_type, metadata.target_node_id, nullptr,
+                     &metadata);
+  }
+}
+
+[[noreturn]] void RDMA_Manager::AbortRdmaFailure(
+    const char* stage, const std::string& qp_type, uint8_t target_node_id,
+    const ibv_wc* wc, const RDMAWriteMetadata* supplied_metadata) {
+  RDMAWriteMetadata metadata;
+  bool have_metadata = false;
+  if (supplied_metadata != nullptr) {
+    metadata = *supplied_metadata;
+    have_metadata = true;
+  } else if (wc != nullptr && wc->wr_id != 0) {
+    std::lock_guard<std::mutex> lock(rdma_write_metadata_mutex_);
+    auto found = rdma_write_metadata_.find(wc->wr_id);
+    if (found != rdma_write_metadata_.end()) {
+      metadata = found->second;
+      have_metadata = true;
+    }
+  }
+
+  const uint64_t wr_id = wc == nullptr ? metadata.wr_id : wc->wr_id;
+  const int wc_status = wc == nullptr ? -1 : static_cast<int>(wc->status);
+  const unsigned int vendor_err = wc == nullptr ? 0 : wc->vendor_err;
+  const int wc_opcode = wc == nullptr ? -1 : static_cast<int>(wc->opcode);
+  const char* status_name =
+      wc == nullptr ? "not-available" : ibv_wc_status_str(wc->status);
+
+  fprintf(stderr,
+          "\n[RDMA FATAL] stage=%s status=0x%x (%s) vendor_syndrome=0x%x\n"
+          "  qp_type=%s target_node_id=%u wc.opcode=0x%x wc.wr_id=%" PRIu64 "\n"
+          "  remote_addr=0x%" PRIx64 " rkey=0x%x msg_size=%zu\n"
+          "  MR_base=0x%" PRIx64 " MR_length=%zu bounds_known=%s metadata_found=%s\n",
+          stage, wc_status, status_name, vendor_err,
+          have_metadata ? metadata.qp_type.c_str() : qp_type.c_str(),
+          have_metadata ? metadata.target_node_id : target_node_id, wc_opcode,
+          wr_id, have_metadata ? metadata.remote_addr : 0,
+          have_metadata ? metadata.rkey : 0,
+          have_metadata ? metadata.msg_size : 0,
+          have_metadata ? metadata.mr_base : 0,
+          have_metadata ? metadata.mr_length : 0,
+          have_metadata && metadata.bounds_known ? "yes" : "no",
+          have_metadata ? "yes" : "no");
+  fprintf(stderr,
+          "[RDMA FATAL] terminating process immediately; no further benchmark "
+          "operations are valid\n");
+  fflush(nullptr);
+  std::cout.flush();
+  std::cerr.flush();
+  _exit(EXIT_FAILURE);
+}
 
 // return 0 means success
 int RDMA_Manager::RDMA_Read(ibv_mr* remote_mr, ibv_mr* local_mr,
@@ -2140,10 +2323,12 @@ int RDMA_Manager::RDMA_Read(ibv_mr* remote_mr, ibv_mr* local_mr,
   //  start = std::chrono::high_resolution_clock::now();
 
   if (rc) {
+    ScanRdmaStats::RecordReadError();
     fprintf(stderr, "failed to post SR %s \n", qp_type.c_str());
     exit(1);
 
   } else {
+    ScanRdmaStats::RecordPostedRead(sge.length, poll_num == 0);
     //      printf("qid: %s", q_id.c_str());
   }
   //  else
@@ -2166,7 +2351,9 @@ int RDMA_Manager::RDMA_Read(ibv_mr* remote_mr, ibv_mr* local_mr,
     auto end = std::chrono::high_resolution_clock::now();
     auto duration = std::chrono::duration_cast<std::chrono::nanoseconds>(end - start);
     
+    if (rc == 0) ScanRdmaStats::RecordCompletedRead(sge.length);
     if (rc != 0) {
+      ScanRdmaStats::RecordReadError();
       std::cout << "RDMA Read Failed" << std::endl;
       std::cout << "q id is" << qp_type << std::endl;
       // 注意：请确保你的 res 指针在这里是安全的
@@ -2195,6 +2382,34 @@ int RDMA_Manager::RDMA_Write(ibv_mr* remote_mr, ibv_mr* local_mr,
   struct ibv_sge sge;
   struct ibv_send_wr* bad_wr = NULL;
   int rc;
+  RDMAWriteMetadata metadata;
+  metadata.qp_type = qp_type;
+  metadata.target_node_id = target_node_id;
+  metadata.remote_addr =
+      remote_mr == nullptr ? 0 : reinterpret_cast<uint64_t>(remote_mr->addr);
+  metadata.rkey = remote_mr == nullptr ? 0 : remote_mr->rkey;
+  metadata.msg_size = msg_size;
+  metadata.mr_base = metadata.remote_addr;
+  metadata.mr_length = remote_mr == nullptr ? 0 : remote_mr->length;
+  metadata.bounds_known = remote_mr != nullptr;
+  if (remote_mr != nullptr && msg_size > remote_mr->length) {
+    AbortRdmaFailure("pre-post msg_size exceeds remote_mr.length", qp_type,
+                     target_node_id, nullptr, &metadata);
+  }
+  uint64_t registered_base = 0;
+  size_t registered_length = 0;
+  if (ResolveRemoteMRBounds(metadata.remote_addr, metadata.rkey,
+                            target_node_id, &registered_base,
+                            &registered_length)) {
+    metadata.mr_base = registered_base;
+    metadata.mr_length = registered_length;
+    metadata.bounds_known = true;
+  }
+  ValidateRdmaWrite(metadata, local_mr);
+  if ((send_flag & IBV_SEND_SIGNALED) == 0) {
+    AbortRdmaFailure("RDMA Write missing IBV_SEND_SIGNALED", qp_type,
+                     target_node_id, nullptr, &metadata);
+  }
   /* prepare the scatter/gather entry */
   memset(&sge, 0, sizeof(sge));
   sge.addr = (uintptr_t)local_mr->addr;
@@ -2203,7 +2418,7 @@ int RDMA_Manager::RDMA_Write(ibv_mr* remote_mr, ibv_mr* local_mr,
   /* prepare the send work request */
   memset(&sr, 0, sizeof(sr));
   sr.next = NULL;
-  sr.wr_id = 0;
+  sr.wr_id = TrackRdmaWrite(&metadata);
   sr.sg_list = &sge;
   sr.num_sge = 1;
   sr.opcode = IBV_WR_RDMA_WRITE;
@@ -2246,7 +2461,10 @@ int RDMA_Manager::RDMA_Write(ibv_mr* remote_mr, ibv_mr* local_mr,
   }
 
   //  start = std::chrono::high_resolution_clock::now();
-  if (rc) fprintf(stderr, "failed to post SR, return is %d\n", rc);
+  if (rc) {
+    AbortRdmaFailure("ibv_post_send RDMA Write", qp_type, target_node_id,
+                     nullptr, &metadata);
+  }
   //  else
   //  {
 //      fprintf(stdout, "RDMA Write Request was posted, OPCODE is %d\n", sr.opcode);
@@ -2256,12 +2474,10 @@ int RDMA_Manager::RDMA_Write(ibv_mr* remote_mr, ibv_mr* local_mr,
     //  auto start = std::chrono::high_resolution_clock::now();
     //  while(std::chrono::high_resolution_clock::now()-start < std::chrono::nanoseconds(msg_size+200000));
     // wait until the job complete.
-    rc = poll_completion(wc, poll_num, qp_type, true, 0);
+    rc = poll_completion(wc, poll_num, qp_type, true, target_node_id);
     if (rc != 0) {
-      std::cout << "RDMA Write Failed" << std::endl;
-      std::cout << "q id is" << qp_type << std::endl;
-      fprintf(stdout, "QP number=0x%x\n", res->qp_map[target_node_id]->qp_num);
-      exit(0);
+      AbortRdmaFailure("poll_completion RDMA Write", qp_type,
+                       target_node_id, nullptr, &metadata);
     }
     delete[] wc;
   }
@@ -2277,6 +2493,26 @@ int RDMA_Manager::RDMA_Write(void* addr, uint32_t rkey, ibv_mr* local_mr,
     struct ibv_sge sge;
     struct ibv_send_wr* bad_wr = NULL;
     int rc;
+    RDMAWriteMetadata metadata;
+    metadata.qp_type = qp_type;
+    metadata.target_node_id = target_node_id;
+    metadata.remote_addr = reinterpret_cast<uint64_t>(addr);
+    metadata.rkey = rkey;
+    metadata.msg_size = msg_size;
+    metadata.bounds_known = ResolveRemoteMRBounds(
+        metadata.remote_addr, rkey, target_node_id, &metadata.mr_base,
+        &metadata.mr_length);
+    if (!metadata.bounds_known) {
+      // RPC reply buffers are peer-advertised MRs and are not part of the
+      // remote SST memory bitmap. Their advertised base is the write address.
+      metadata.mr_base = metadata.remote_addr;
+      metadata.mr_length = msg_size;
+    }
+    ValidateRdmaWrite(metadata, local_mr);
+    if ((send_flag & IBV_SEND_SIGNALED) == 0) {
+      AbortRdmaFailure("RDMA Write missing IBV_SEND_SIGNALED", qp_type,
+                       target_node_id, nullptr, &metadata);
+    }
     /* prepare the scatter/gather entry */
     memset(&sge, 0, sizeof(sge));
     sge.addr = (uintptr_t)local_mr->addr;
@@ -2285,7 +2521,7 @@ int RDMA_Manager::RDMA_Write(void* addr, uint32_t rkey, ibv_mr* local_mr,
     /* prepare the send work request */
     memset(&sr, 0, sizeof(sr));
     sr.next = NULL;
-    sr.wr_id = 0;
+    sr.wr_id = TrackRdmaWrite(&metadata);
     sr.sg_list = &sge;
     sr.num_sge = 1;
     sr.opcode = IBV_WR_RDMA_WRITE;
@@ -2298,6 +2534,14 @@ int RDMA_Manager::RDMA_Write(void* addr, uint32_t rkey, ibv_mr* local_mr,
     //  auto stop = std::chrono::high_resolution_clock::now();
     //  auto duration = std::chrono::duration_cast<std::chrono::nanoseconds>(stop - start); printf("RDMA Write send preparation size: %zu elapse: %ld\n", msg_size, duration.count()); start = std::chrono::high_resolution_clock::now();
     ibv_qp* qp;
+    const bool uses_main_qp = qp_type != "read_local" &&
+                              qp_type != "write_local_flush" &&
+                              qp_type != "write_local_compact";
+    std::unique_lock<std::mutex> main_qp_lock;
+    if (uses_main_qp && poll_num != 0) {
+      main_qp_lock =
+          std::unique_lock<std::mutex>(main_qp_send_mutex_[target_node_id]);
+    }
     if (qp_type == "read_local"){
       //    assert(false);// Never comes to here
       qp = static_cast<ibv_qp*>(qp_local_read.at(target_node_id)->Get());
@@ -2328,7 +2572,10 @@ int RDMA_Manager::RDMA_Write(void* addr, uint32_t rkey, ibv_mr* local_mr,
     }
 
     //  start = std::chrono::high_resolution_clock::now();
-    if (rc) fprintf(stderr, "failed to post SR, return is %d\n", rc);
+    if (rc) {
+      AbortRdmaFailure("ibv_post_send RDMA Write", qp_type, target_node_id,
+                       nullptr, &metadata);
+    }
     //  else
     //  {
     //      fprintf(stdout, "RDMA Write Request was posted, OPCODE is %d\n", sr.opcode);
@@ -2340,10 +2587,8 @@ int RDMA_Manager::RDMA_Write(void* addr, uint32_t rkey, ibv_mr* local_mr,
       // wait until the job complete.
       rc = poll_completion(wc, poll_num, qp_type, true, target_node_id);
       if (rc != 0) {
-        std::cout << "RDMA Write Failed" << std::endl;
-        std::cout << "q id is" << qp_type << std::endl;
-        fprintf(stdout, "QP number=0x%x\n", res->qp_map[target_node_id]->qp_num);
-        exit(0);
+        AbortRdmaFailure("poll_completion RDMA Write", qp_type,
+                         target_node_id, nullptr, &metadata);
       }else{
         DEBUG("RDMA write successfully\n");
       }
@@ -2363,6 +2608,24 @@ int RDMA_Manager::RDMA_Write_Imme(void* addr, uint32_t rkey, ibv_mr* local_mr,
   struct ibv_sge sge;
   struct ibv_send_wr* bad_wr = NULL;
   int rc;
+  RDMAWriteMetadata metadata;
+  metadata.qp_type = qp_type;
+  metadata.target_node_id = target_node_id;
+  metadata.remote_addr = reinterpret_cast<uint64_t>(addr);
+  metadata.rkey = rkey;
+  metadata.msg_size = msg_size;
+  metadata.bounds_known = ResolveRemoteMRBounds(
+      metadata.remote_addr, rkey, target_node_id, &metadata.mr_base,
+      &metadata.mr_length);
+  if (!metadata.bounds_known) {
+    metadata.mr_base = metadata.remote_addr;
+    metadata.mr_length = msg_size;
+  }
+  ValidateRdmaWrite(metadata, local_mr);
+  if ((send_flag & IBV_SEND_SIGNALED) == 0) {
+    AbortRdmaFailure("RDMA Write with immediate missing IBV_SEND_SIGNALED",
+                     qp_type, target_node_id, nullptr, &metadata);
+  }
   /* prepare the scatter/gather entry */
   memset(&sge, 0, sizeof(sge));
   sge.addr = (uintptr_t)local_mr->addr;
@@ -2371,7 +2634,7 @@ int RDMA_Manager::RDMA_Write_Imme(void* addr, uint32_t rkey, ibv_mr* local_mr,
   /* prepare the send work request */
   memset(&sr, 0, sizeof(sr));
   sr.next = NULL;
-  sr.wr_id = 0;
+  sr.wr_id = TrackRdmaWrite(&metadata);
   sr.sg_list = &sge;
   sr.num_sge = 1;
   sr.imm_data = imme;
@@ -2385,6 +2648,14 @@ int RDMA_Manager::RDMA_Write_Imme(void* addr, uint32_t rkey, ibv_mr* local_mr,
   //  auto stop = std::chrono::high_resolution_clock::now();
   //  auto duration = std::chrono::duration_cast<std::chrono::nanoseconds>(stop - start); printf("RDMA Write send preparation size: %zu elapse: %ld\n", msg_size, duration.count()); start = std::chrono::high_resolution_clock::now();
   ibv_qp* qp;
+  const bool uses_main_qp = qp_type != "read_local" &&
+                            qp_type != "write_local_flush" &&
+                            qp_type != "write_local_compact";
+  std::unique_lock<std::mutex> main_qp_lock;
+  if (uses_main_qp && poll_num != 0) {
+    main_qp_lock =
+        std::unique_lock<std::mutex>(main_qp_send_mutex_[target_node_id]);
+  }
   if (qp_type == "read_local"){
     //    assert(false);// Never comes to here
     qp = static_cast<ibv_qp*>(qp_local_read.at(target_node_id)->Get());
@@ -2414,9 +2685,10 @@ int RDMA_Manager::RDMA_Write_Imme(void* addr, uint32_t rkey, ibv_mr* local_mr,
     rc = ibv_post_send(qp, &sr, &bad_wr);
     l.unlock();
   }
-  assert(rc == 0);
-  //  start = std::chrono::high_resolution_clock::now();
-  if (rc) fprintf(stderr, "failed to post SR, return is %d\n", rc);
+  if (rc) {
+    AbortRdmaFailure("ibv_post_send RDMA Write with immediate", qp_type,
+                     target_node_id, nullptr, &metadata);
+  }
   //  else
   //  {
   //      fprintf(stdout, "RDMA Write Request was posted, OPCODE is %d\n", sr.opcode);
@@ -2428,10 +2700,8 @@ int RDMA_Manager::RDMA_Write_Imme(void* addr, uint32_t rkey, ibv_mr* local_mr,
     // wait until the job complete.
     rc = poll_completion(wc, poll_num, qp_type, true, target_node_id);
     if (rc != 0) {
-      std::cout << "RDMA Write Failed" << std::endl;
-      std::cout << "q id is" << qp_type << std::endl;
-      fprintf(stdout, "QP number=0x%x\n", res->qp_map[target_node_id]->qp_num);
-      exit(0);
+      AbortRdmaFailure("poll_completion RDMA Write with immediate", qp_type,
+                       target_node_id, nullptr, &metadata);
     }else{
       DEBUG("RDMA write successfully\n");
     }
@@ -2814,9 +3084,9 @@ int RDMA_Manager::poll_completion(ibv_wc* wc_p, int num_entries,
   // unsigned long start_time_msec;
   // unsigned long cur_time_msec;
   // struct timeval cur_time;
+  if (num_entries <= 0) return 0;
   int poll_result;
   int poll_num = 0;
-  int rc = 0;
   ibv_cq* cq;
   /* poll the completion for a while before giving up of doing it .. */
   // gettimeofday(&cur_time, NULL);
@@ -2847,52 +3117,37 @@ int RDMA_Manager::poll_completion(ibv_wc* wc_p, int num_entries,
   }
   // l.unlock();
   uint64_t poll_spin_count = 0;
-  do {
-    poll_result = ibv_poll_cq(cq, num_entries, &wc_p[poll_num]);
-    if (poll_result < 0)
-      break;
-    else
-      poll_num = poll_num + poll_result;
+  while (poll_num < num_entries) {
+    const int remaining = num_entries - poll_num;
+    poll_result = ibv_poll_cq(cq, remaining, &wc_p[poll_num]);
+    if (poll_result < 0) {
+      AbortRdmaFailure("ibv_poll_cq", qp_type, target_node_id, nullptr);
+    }
+    if (poll_result > 0) {
+      for (int i = 0; i < poll_result; ++i) {
+        ibv_wc* completion = &wc_p[poll_num + i];
+        if (completion->status != IBV_WC_SUCCESS) {
+          AbortRdmaFailure("completion", qp_type, target_node_id,
+                           completion);
+        }
+        CompleteRdmaWrite(completion->wr_id);
+      }
+      poll_num += poll_result;
+      continue;
+    }
     // 🌟 核心修复 3B：硬件级防卡死指令！
     // 🌟 纯汇编级防卡死指令，不需要任何头文件！
-    if (poll_num < num_entries) {
-        __asm__ __volatile__("pause"); 
-    }
+    __asm__ __volatile__("pause");
     // 🌟 加这个防死循环探针：自旋 1 亿次还没结果，说明网卡层面已经不返回了！
     if (++poll_spin_count % 100000000 == 0) {
         printf("⚠️ [RDMA ALARM] Polling CQ for qp_type [%s] is taking forever! Spin count: %lu. Possible RDMA HW deadlock!\n", 
                 qp_type.c_str(), poll_spin_count);
+        fflush(stdout);
     }
     /*gettimeofday(&cur_time, NULL);
     cur_time_msec = (cur_time.tv_sec * 1000) + (cur_time.tv_usec / 1000);*/
-  } while (poll_num < num_entries);  // && ((cur_time_msec - start_time_msec) < MAX_POLL_CQ_TIMEOUT));
-  //*(end) = std::chrono::steady_clock::now();
-  // end = std::chrono::steady_clock::now();
-  assert(poll_num == num_entries);
-  if (poll_result < 0) {
-    /* poll CQ failed */
-    fprintf(stderr, "poll CQ failed\n");
-    rc = 1;
-  } else if (poll_result == 0) { /* the CQ is empty */
-    fprintf(stderr, "completion wasn't found in the CQ after timeout\n");
-    rc = 1;
-  } else {
-    /* CQE found */
-    // fprintf(stdout, "completion was found in CQ with status 0x%x\n", wc.status);
-    /* check the completion status (here we don't care about the completion opcode */
-    for (auto i = 0; i < num_entries; i++) {
-      if (wc_p[i].status !=
-          IBV_WC_SUCCESS)  // TODO:: could be modified into check all the entries in the array
-      {
-        fprintf(stderr,
-                "number %d got bad completion with status: 0x%x, vendor syndrome: 0x%x\n",
-                i, wc_p[i].status, wc_p[i].vendor_err);
-        assert(false);
-        rc = 1;
-      }
-    }
   }
-  return rc;
+  return 0;
 }
 
 int RDMA_Manager::try_poll_completions(ibv_wc* wc_p,
@@ -2900,8 +3155,8 @@ int RDMA_Manager::try_poll_completions(ibv_wc* wc_p,
                                                    std::string& qp_type,
                                                    bool send_cq,
                                                    uint8_t target_node_id) {
+  if (num_entries <= 0) return 0;
   int poll_result = 0;
-  int poll_num = 0;
   ibv_cq* cq;
   /* poll the completion for a while before giving up of doing it .. */
   // gettimeofday(&cur_time, NULL);
@@ -2929,19 +3184,16 @@ int RDMA_Manager::try_poll_completions(ibv_wc* wc_p,
     assert(cq != nullptr);
   }
 
-  poll_result = ibv_poll_cq(cq, num_entries, &wc_p[poll_num]);
-#ifndef NDEBUG
-  if (poll_result > 0){
-    if (wc_p[poll_result-1].status !=
-    IBV_WC_SUCCESS)  // TODO:: could be modified into check all the entries in the array
-    {
-      fprintf(stderr,
-              "number %d got bad completion with status: 0x%x, vendor syndrome: 0x%x\n",
-              poll_result-1, wc_p[poll_result-1].status, wc_p[poll_result-1].vendor_err);
-      assert(false);
-    }
+  poll_result = ibv_poll_cq(cq, num_entries, wc_p);
+  if (poll_result < 0) {
+    AbortRdmaFailure("try ibv_poll_cq", qp_type, target_node_id, nullptr);
   }
-#endif
+  for (int i = 0; i < poll_result; ++i) {
+    if (wc_p[i].status != IBV_WC_SUCCESS) {
+      AbortRdmaFailure("try completion", qp_type, target_node_id, &wc_p[i]);
+    }
+    CompleteRdmaWrite(wc_p[i].wr_id);
+  }
   return poll_result;
 }
 /******************************************************************************
@@ -3023,11 +3275,11 @@ bool RDMA_Manager::Remote_Memory_Register(size_t size, uint8_t target_node_id,
   receive_pointer = (RDMA_Reply*)receive_mr.addr;
   //Clear the reply buffer for the polling.
   *receive_pointer = {};
-  post_send<RDMA_Request>(&send_mr, target_node_id, std::string("main"));
   ibv_wc wc[2] = {};
 
 
-  if (poll_completion(wc, 1, std::string("main"), true, target_node_id)){
+  if (post_send_and_poll<RDMA_Request>(
+          &send_mr, target_node_id, std::string("main"), wc, 1)) {
     fprintf(stderr, "failed to poll send for remote memory register\n");
     return false;
   }
@@ -3080,11 +3332,11 @@ bool RDMA_Manager::Print_Remote_CPU_RPC(uint8_t target_node_id) {
 //  receive_pointer = (RDMA_Reply*)receive_mr.addr;
   //Clear the reply buffer for the polling.
 //  *receive_pointer = {};
-  post_send<RDMA_Request>(&send_mr, target_node_id, std::string("main"));
   ibv_wc wc[2] = {};
 
 
-  if (poll_completion(wc, 1, std::string("main"), true, target_node_id)){
+  if (post_send_and_poll<RDMA_Request>(
+          &send_mr, target_node_id, std::string("main"), wc, 1)) {
     fprintf(stderr, "failed to poll send for remote memory register\n");
     return false;
   }
@@ -3135,7 +3387,6 @@ bool RDMA_Manager::Remote_Query_Pair_Connection(std::string& qp_type,
   //Clear the reply buffer for the polling.
   *receive_pointer = {};
 //  post_receive<registered_qp_config>(res->mr_receive, std::string("main"));
-  post_send<RDMA_Request>(&send_mr, target_node_id, std::string("main"));
   ibv_wc wc[2] = {};
   //  while(wc.opcode != IBV_WC_RECV){
   //    poll_completion(&wc);
@@ -3145,8 +3396,8 @@ bool RDMA_Manager::Remote_Query_Pair_Connection(std::string& qp_type,
   //
   //  }
   //  assert(wc.opcode == IBV_WC_RECV);
-  if (poll_completion(wc, 1, std::string("main"),
-                      true, target_node_id)){
+  if (post_send_and_poll<RDMA_Request>(
+          &send_mr, target_node_id, std::string("main"), wc, 1)) {
 //    assert(try_poll_completions(wc, 1, std::string("main"),true) == 0);
     fprintf(stderr, "failed to poll send for remote memory register\n");
     return false;
@@ -3387,6 +3638,132 @@ retry:
   }
 
 }
+uint64_t RDMA_Manager::RegisterAlignmentAllocation(
+    uint8_t owner, std::vector<AlignmentAllocationRegistry::Slot> slots) {
+  return alignment_allocations_.Register(owner, std::move(slots));
+}
+
+bool RDMA_Manager::ReleaseAlignmentAllocation(uint64_t id, uint8_t owner,
+                                             uint64_t* bytes) {
+  return alignment_allocations_.Release(id, owner,
+      [this](const AlignmentAllocationRegistry::Slot& slot) {
+        if (!Deallocate_Local_RDMA_Slot(slot.address, static_cast<Chunk_type>(slot.pool))) {
+          std::fprintf(stderr, "[GC FATAL] invalid alignment slot release\n");
+          std::abort();
+        }
+      }, bytes);
+}
+
+void RDMA_Manager::ReleaseAlignmentAllocationRPC(uint8_t target, uint64_t id) {
+  std::lock_guard<std::mutex> serialize(alignment_release_rpc_mutex_);
+  ibv_mr send = {}, receive = {};
+  Allocate_Local_RDMA_Slot(send, Message);
+  Allocate_Local_RDMA_Slot(receive, Message);
+  auto* request = static_cast<RDMA_Request*>(send.addr);
+  *request = {};
+  request->command = release_alignment_table;
+  request->content.unpinned_version_id = id;
+  request->buffer = receive.addr; request->rkey = receive.rkey;
+  auto* reply = static_cast<RDMA_Reply*>(receive.addr);
+  *reply = {};
+  ibv_wc wc = {};
+  if (post_send_and_poll<RDMA_Request>(&send, target, "main", &wc, 1) ||
+      !poll_reply_buffer(reply) || !reply->content.alignment_release.ok) {
+    std::fprintf(stderr, "[GC FATAL] alignment release was not acknowledged, token=%llu\n",
+                 static_cast<unsigned long long>(id));
+    std::abort();
+  }
+  const uint64_t released=reply->content.alignment_release.bytes;
+  if(alignment_live_slot_bytes_.fetch_sub(released)<released)std::abort();
+  alignment_release_ack_bytes_.fetch_add(reply->content.alignment_release.bytes,
+                                        std::memory_order_relaxed);
+  Deallocate_Local_RDMA_Slot(receive.addr, Message);
+  Deallocate_Local_RDMA_Slot(send.addr, Message);
+}
+
+uint64_t RDMA_Manager::MemoryPressureBytes() {
+  uint64_t used=alignment_live_slot_bytes_.load();
+  std::shared_lock<std::shared_mutex> lock(remote_mem_mutex);
+  for(const auto& pool:Remote_Mem_Bitmap)
+    for(const auto& node:*pool.second)
+      for(const auto& region:*node.second)
+        used+=region.second->used_slots()*region.second->get_chunk_size();
+  space_gc_used_hint_.store(used);return used;
+}
+
+std::string RDMA_Manager::LocalPoolUsageJSON() {
+  // Snapshot before local_mem_mutex: release holds registry then pool locks.
+  const auto gc = alignment_allocations_.Snapshot();
+  // Shared lock pairs with the unique-lock growth path in Allocate_Local_RDMA_Slot.
+  std::shared_lock<std::shared_mutex> lock(local_mem_mutex);
+  std::ostringstream out;
+  out << "{\"pools\":[";
+  bool first = true;
+  for (auto& pool : name_to_mem_pool) {
+    uint64_t regions = 0, total_slots = 0, used_slots = 0, registered_bytes = 0;
+    const size_t chunk = name_to_chunksize.at(pool.first);
+    for (auto& region : pool.second) {
+      regions++;
+      total_slots += region.second->get_element_size();
+      used_slots += region.second->used_slots();
+      registered_bytes += region.second->get_mr_ori()->length;
+    }
+    if (!first) out << ',';
+    first = false;
+    out << "{\"pool\":\"" << EnumStrings[pool.first] << "\",\"chunk_bytes\":" << chunk
+        << ",\"regions\":" << regions << ",\"total_slots\":" << total_slots
+        << ",\"used_slots\":" << used_slots << ",\"used_bytes\":" << used_slots * chunk
+        << ",\"registered_bytes\":" << registered_bytes << '}';
+  }
+  out << "],\"preregistered_free_regions\":" << pre_allocated_pool.size()
+      << ",\"total_registered_bytes\":" << total_assigned_memory_size
+      << ",\"alignment_gc\":{\"live_tables\":" << gc.live_tables
+      << ",\"live_slot_bytes\":" << gc.live_bytes
+      << ",\"allocated_slot_bytes\":" << gc.allocated_bytes
+      << ",\"released_slot_bytes\":" << gc.released_bytes
+      << ",\"released_tables\":" << gc.released_tables
+      << ",\"duplicate_releases\":" << gc.duplicate_releases
+      << ",\"rejected_releases\":" << gc.rejected_releases << "}}";
+  return out.str();
+}
+std::string RDMA_Manager::RemotePoolUsageJSON() {
+  // CN-side view of slots this compute node holds on memory nodes.
+  std::shared_lock<std::shared_mutex> lock(remote_mem_mutex);
+  std::ostringstream out;
+  out << "{\"pools\":[";
+  bool first = true;
+  for (auto& pool : Remote_Mem_Bitmap) {
+    uint64_t regions = 0, total_slots = 0, used_slots = 0, registered_bytes = 0;
+    const size_t chunk = name_to_chunksize.at(pool.first);
+    for (auto& bynode : *pool.second) {
+      for (auto& region : *bynode.second) {
+        regions++;
+        total_slots += region.second->get_element_size();
+        used_slots += region.second->used_slots();
+        registered_bytes += region.second->get_mr_ori()->length;
+      }
+    }
+    if (!first) out << ',';
+    first = false;
+    out << "{\"pool\":\"" << EnumStrings[pool.first] << "\",\"chunk_bytes\":" << chunk
+        << ",\"regions\":" << regions << ",\"total_slots\":" << total_slots
+        << ",\"used_slots\":" << used_slots << ",\"used_bytes\":" << used_slots * chunk
+        << ",\"registered_bytes\":" << registered_bytes << '}';
+  }
+  out << "],\"remote_reclaimed_bytes\":" << remote_reclaimed_bytes_.load()
+      << ",\"alignment_release_ack_bytes\":" << alignment_release_ack_bytes_.load()
+      << ",\"alignment_live_slot_bytes\":" << alignment_live_slot_bytes_.load()
+      << ",\"space_gc\":{\"used_hint_bytes\":" << space_gc_used_hint_.load()
+      << ",\"reserved_bytes\":" << space_gc_reserved_bytes_.load()
+      << ",\"batches\":" << space_gc_batches_.load()
+      << ",\"failures\":" << space_gc_failures_.load()
+      << ",\"pressure\":" << space_gc_pressure_.load()
+      << ",\"inflight\":" << space_gc_inflight_.load()
+      << ",\"high_bytes\":" << space_gc_high_bytes_
+      << ",\"low_bytes\":" << space_gc_low_bytes_
+      << ",\"budget_bytes\":" << space_gc_budget_bytes_ << "}}";
+  return out.str();
+}
 size_t RDMA_Manager::Calculate_size_of_pool(Chunk_type pool_name) {
   size_t Sum = 0;
   Sum = name_to_mem_pool.at(pool_name).size() * name_to_chunksize.at(pool_name);
@@ -3485,6 +3862,7 @@ bool RDMA_Manager::Deallocate_Remote_RDMA_Slot(void* p, uint8_t target_node_id,
       bool status = mr_iter->second->deallocate_memory_slot(
           buff_offset / mr_iter->second->get_chunk_size());
       assert(status);
+      if (status) remote_reclaimed_bytes_.fetch_add(mr_iter->second->get_chunk_size(), std::memory_order_relaxed);
       return status;
     }
     else {
@@ -3501,6 +3879,7 @@ bool RDMA_Manager::Deallocate_Remote_RDMA_Slot(void* p, uint8_t target_node_id,
       bool status = mr_iter->second->deallocate_memory_slot(
           buff_offset / mr_iter->second->get_chunk_size());
       assert(status);
+      if (status) remote_reclaimed_bytes_.fetch_add(mr_iter->second->get_chunk_size(), std::memory_order_relaxed);
       return status;
     }else{
       printf("[Bitmap Debug] FATAL: Addr %p offset out of bounds! (Middle)\n", p);

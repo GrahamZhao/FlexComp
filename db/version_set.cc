@@ -3,6 +3,7 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
 #include "db/version_set.h"
+#include "util/scan_rdma_stats.h"
 
 #include "db/filename.h"
 #include "db/log_reader.h"
@@ -11,7 +12,10 @@
 #include "db/table_cache.h"
 //#include "db/dbformat.h"
 #include <algorithm>
+#include <sstream>
 #include <cstdio>
+#include <unordered_set>
+#include <mutex>
 
 #include "TimberSaw/env.h"
 
@@ -239,9 +243,82 @@ Iterator* Version::NewConcatenatingIterator(const ReadOptions& options,
 //    : subversion(sub_version) {}
 void Version::AddIterators(const ReadOptions& options,
                            std::vector<Iterator*>* iters) {
+  // Count logical sorted streams independently of overlap-fallback iterators.
+  // This Version is pinned by the scan; no current-Version lookup is needed.
+  if (ScanRdmaStats::HasActiveScan()) {
+    uint64_t scan_logical_runs = 0;
+    const int scan_tiering_max_level = vset_->options_->tiering_max_level;
+    for (int scan_level = 0; scan_level < config::kNumLevels; ++scan_level) {
+      if (levels_[scan_level].empty()) continue;
+      if (scan_level > scan_tiering_max_level) {
+        ++scan_logical_runs;
+      } else if (!tiering_runs_[scan_level].empty()) {
+        for (const auto& scan_run : tiering_runs_[scan_level]) {
+          if (scan_run.is_indep) {
+            for (const auto& scan_file : scan_run.files) {
+              if (scan_file != nullptr) ++scan_logical_runs;
+            }
+          } else if (!scan_run.files.empty()) {
+            ++scan_logical_runs;
+          }
+        }
+      } else {
+        // Missing run cache: reconstruct logical grouping from metadata even
+        // though the existing iterator path falls back to one child per file.
+        std::unordered_set<uint64_t> scan_run_ids;
+        for (const auto& scan_file : levels_[scan_level]) {
+          if (scan_file == nullptr) continue;
+          if (scan_file->sub_level_id == 0) ++scan_logical_runs;
+          else scan_run_ids.insert(scan_file->sub_level_id);
+        }
+        scan_logical_runs += scan_run_ids.size();
+      }
+    }
+    ScanRdmaStats::RecordLayout(levels_[0].size(), scan_logical_runs);
+  }
+
   // 🌟 [Checkpoint A]: 进入函数，确认核心组件状态
 
   int tiering_max_level = vset_->options_->tiering_max_level;
+
+  // A TwoLevelFileIterator is only correct when the files can be
+  // concatenated without moving backwards in internal-key order.  Metadata
+  // compaction may leave overlapping physical files in a run/level, so verify
+  // the range invariant before selecting the concatenating fast path.
+  auto can_concatenate = [this](
+                             const std::vector<std::shared_ptr<
+                                 RemoteMemTableMetaData>>& files) {
+    for (size_t i = 1; i < files.size(); ++i) {
+      if (files[i - 1] == nullptr || files[i] == nullptr ||
+          vset_->icmp_.Compare(files[i - 1]->largest.Encode(),
+                              files[i]->smallest.Encode()) > 0) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  auto add_individual_file_iterators =
+      [this, &options, iters](
+          const std::vector<std::shared_ptr<RemoteMemTableMetaData>>& files) {
+        for (const auto& file : files) {
+          if (file != nullptr) {
+            iters->push_back(
+                vset_->table_cache_->NewIterator(options, file));
+          }
+        }
+      };
+
+  auto report_overlap_fallback = [](int level, size_t file_count) {
+    static std::atomic<bool> reported{false};
+    if (!reported.exchange(true)) {
+      std::fprintf(
+          stderr,
+          "[Iterator fallback] level=%d files=%zu have overlapping or "
+          "out-of-order ranges; using per-file merge iterators\n",
+          level, file_count);
+    }
+  };
 
   for (int level = 0; level < config::kNumLevels; level++) {
     if (levels_[level].empty()) continue;
@@ -261,9 +338,14 @@ void Version::AddIterators(const ReadOptions& options,
               iters->push_back(vset_->table_cache_->NewIterator(options, f));
             }
           } else {
-            // 情况 B：成体系的 Run，内部非重叠，使用高效串联迭代器
-            // printf("DEBUG [C]: Creating RunIterator for level %d, sub_level files=%zu\n", level, run.files.size());
-            iters->push_back(NewConcatenatingIteratorForRun(options, level, run));
+            // 情况 B：只有真正非重叠的 Run 才能使用串联迭代器。
+            if (can_concatenate(run.files)) {
+              iters->push_back(
+                  NewConcatenatingIteratorForRun(options, level, run));
+            } else {
+              report_overlap_fallback(level, run.files.size());
+              add_individual_file_iterators(run.files);
+            }
           }
         }
       } else {
@@ -277,8 +359,12 @@ void Version::AddIterators(const ReadOptions& options,
     // 🐌 LEVELING 模式 (标准非重叠层)
     // -----------------------------------------------------------------
     else {
-      // printf("DEBUG [D]: Level %d using LevelingIterator\n", level);
-      iters->push_back(NewConcatenatingIterator(options, level));
+      if (can_concatenate(levels_[level])) {
+        iters->push_back(NewConcatenatingIterator(options, level));
+      } else {
+        report_overlap_fallback(level, levels_[level].size());
+        add_individual_file_iterators(levels_[level]);
+      }
     }
   }
 }
@@ -815,8 +901,6 @@ bool Version::RecordReadSample(Slice internal_key) {
 void Version::Ref(int mark) {
 #ifndef NDEBUG
   this_version_mtx.lock();
-  if (std::find(ref_mark_collection.begin(), ref_mark_collection.end(), mark) != ref_mark_collection.end())
-    printf("mark in the ref\n");
   ref_mark_collection.push_back(mark);
   this_version_mtx.unlock();
 #endif
@@ -833,8 +917,9 @@ void Version::Unref(int mark) {
   unref_mark_collection.push_back(mark);
   this_version_mtx.unlock();
 #endif
-  refs_.fetch_sub(1);
-  if (refs_.load() == 0) {
+  const int previous_refs = refs_.fetch_sub(1, std::memory_order_acq_rel);
+  assert(previous_refs > 0);
+  if (previous_refs == 1) {
     DEBUG("Version get garbage collected\n");
 #ifndef NDEBUG
     vset_->version_remain--;
@@ -1819,6 +1904,9 @@ uint64_t VersionSet::ApproximateOffsetOf(Version* v, const InternalKey& ikey) {
 }
 
 void VersionSet::AddLiveFiles(std::set<uint64_t>* live) {
+  // Pin the version list against AppendVersion and Version destruction while
+  // enumerating immutable file vectors. This lock is never held during I/O.
+  std::lock_guard<SpinMutex> list_lock(version_set_list);
   for (Version* v = dummy_versions_.next_; v != &dummy_versions_;
        v = v->next_) {
     for (int level = 0; level < config::kNumLevels; level++) {
@@ -1835,6 +1923,75 @@ int64_t VersionSet::NumLevelBytes(int level) const {
   assert(level < config::kNumLevels);
   return TotalFileSize(current_.load()->levels_[level]);
 }
+std::string VersionSet::SpaceSnapshotJSON() {
+  // Same list pin as AddLiveFiles; never held during I/O.
+  std::lock_guard<SpinMutex> list_lock(version_set_list);
+  Version* v = current_.load();
+  std::ostringstream out;
+  out << "{\"levels\":[";
+  uint64_t t_files = 0, t_virtual = 0, t_logical = 0, t_physical = 0, t_jumps = 0;
+  uint64_t p_tables = 0, p_entries = 0, p_copy = 0, p_pinned = 0;
+  std::vector<PayloadGarbageFile> payload_files;
+  for (int level = 0; level < config::kNumLevels; level++) {
+    uint64_t files = 0, virtual_files = 0, logical = 0, physical = 0, jumps = 0;
+    uint64_t v_logical = 0, v_physical = 0, v_entries = 0;
+    for (const auto& f : v->levels_[level]) {
+      payload_files.push_back(f->GarbageAccountingFile());
+      files++;
+      logical += f->file_size;
+      physical += f->physical_size;
+      jumps += f->jump_count;
+      if (f->is_virtual) {
+        virtual_files++;
+        v_logical += f->file_size;
+        v_physical += f->physical_size;
+        v_entries += f->virtual_index_entries;
+      }
+    }
+    if (level > 0) out << ',';
+    out << "{\"level\":" << level << ",\"files\":" << files
+        << ",\"virtual_files\":" << virtual_files
+        << ",\"logical_bytes\":" << logical
+        << ",\"physical_bytes\":" << physical
+        << ",\"jump_count\":" << jumps
+        << ",\"virtual_logical_bytes\":" << v_logical
+        << ",\"virtual_physical_bytes\":" << v_physical
+        << ",\"virtual_index_entries\":" << v_entries << '}';
+    t_files += files; t_virtual += virtual_files; t_logical += logical;
+    t_physical += physical; t_jumps += jumps;
+    p_tables += virtual_files; p_entries += v_entries;
+    p_copy += v_logical; p_pinned += v_physical;
+  }
+  const auto garbage=PayloadGarbageAccounting(payload_files).All();
+  out << "],\"payload_garbage\":{\"physical_payload_bytes\":" << garbage.physical_bytes
+      << ",\"referenced_payload_bytes\":" << garbage.referenced_bytes
+      << ",\"garbage_payload_bytes\":" << garbage.garbage_bytes
+      << ",\"physical_owners\":" << garbage.owners
+      << ",\"valid\":" << (garbage.valid ? "true" : "false")
+      << ",\"ratio\":" << garbage.ratio()
+      << "},\"totals\":{\"files\":" << t_files
+      << ",\"virtual_files\":" << t_virtual
+      << ",\"logical_bytes\":" << t_logical
+      << ",\"physical_bytes\":" << t_physical
+      << ",\"jump_count\":" << t_jumps
+      << "},\"pending_consolidation\":{\"virtual_tables\":" << p_tables
+      << ",\"virtual_index_entries\":" << p_entries
+      << ",\"copy_bytes\":" << p_copy
+      << ",\"pinned_physical_bytes\":" << p_pinned
+      << "},\"level_locked\":[";
+  for (int level = 0; level < config::kNumLevels; level++) {
+    if (level > 0) out << ',';
+    out << (level_is_locked_[level].load() ? 1 : 0);
+  }
+  out << "],\"in_progress\":[";
+  for (int level = 0; level < config::kNumLevels; level++) {
+    if (level > 0) out << ',';
+    out << v->in_progress[level].size();
+  }
+  out << "]}";
+  return out.str();
+}
+
 
 int64_t VersionSet::MaxNextLevelOverlappingBytes() {
   int64_t result = 0;
@@ -1936,6 +2093,45 @@ Iterator* VersionSet::MakeIndexIterator(Compaction* c) {
   // 🌟 抛弃裸数组，直接使用 std::vector 管理迭代器指针，省去计算 space 的烦恼
   std::vector<Iterator*> list;
 
+  // Concatenating file iterators are only valid when every file ends before
+  // the next file begins.  Tiering run identifiers describe provenance, but
+  // do not by themselves guarantee that key ranges are disjoint.  Violating
+  // this invariant makes the index-only compaction builder append keys out of
+  // order and permanently creates a corrupt virtual table.
+  auto can_concatenate = [this](
+                             const std::vector<std::shared_ptr<
+                                 RemoteMemTableMetaData>>& files) {
+    for (size_t i = 1; i < files.size(); ++i) {
+      if (files[i - 1] == nullptr || files[i] == nullptr ||
+          icmp_.Compare(files[i - 1]->largest.Encode(),
+                        files[i]->smallest.Encode()) > 0) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  auto add_individual_index_iterators =
+      [this, &options, &list](
+          const std::vector<std::shared_ptr<RemoteMemTableMetaData>>& files) {
+        for (const auto& file : files) {
+          if (file != nullptr) {
+            list.push_back(table_cache_->NewIndexIterator(options, file));
+          }
+        }
+      };
+
+  auto report_index_merge_fallback = [](int level, size_t file_count) {
+    static std::atomic<bool> reported{false};
+    if (!reported.exchange(true)) {
+      std::fprintf(
+          stderr,
+          "[Index merge fallback] level=%d files=%zu have overlapping or "
+          "out-of-order ranges; merging per-file index iterators\n",
+          level, file_count);
+    }
+  };
+
   // 🌟 遍历参与 Compaction 的两个输入层
   for (int which = 0; which < 2; which++) {
     if (c->inputs_[which].empty()) continue;
@@ -1977,25 +2173,38 @@ Iterator* VersionSet::MakeIndexIterator(Compaction* c) {
                       return icmp_.Compare(a->smallest, b->smallest) < 0;
                     });
 
-          // 动态分配在堆上，让底层的 LevelFileNumIterator 能够安全引用
-          auto safe_run_files = new std::vector<std::shared_ptr<RemoteMemTableMetaData>>(run_files);
-          
-          // 💡 将堆内存托管给本次 Compaction 对象，防止内存泄漏！
-          c->RegisterRunGroupCache(safe_run_files);
+          if (can_concatenate(run_files)) {
+            // 动态分配在堆上，让底层的 LevelFileNumIterator 能够安全引用
+            auto safe_run_files =
+                new std::vector<std::shared_ptr<RemoteMemTableMetaData>>(
+                    run_files);
 
-          // 核心魔法：原本产生 N 个迭代器，现在串联成仅仅 1 个！
-          list.push_back(NewTwoLevelFileIterator(
-              new Version::LevelFileNumIterator(icmp_, safe_run_files),
-              &GetIndexIterator, table_cache_, options));
+            // 💡 将堆内存托管给本次 Compaction 对象，防止内存泄漏！
+            c->RegisterRunGroupCache(safe_run_files);
+
+            // 只有范围严格可串联时才使用降维快路径。
+            list.push_back(NewTwoLevelFileIterator(
+                new Version::LevelFileNumIterator(icmp_, safe_run_files),
+                &GetIndexIterator, table_cache_, options));
+          } else {
+            report_index_merge_fallback(current_level, run_files.size());
+            add_individual_index_iterators(run_files);
+          }
         }
       }
     } else {
       // -----------------------------------------------------------------
       // 🐌 LEVELING 模式：文件严格不重叠，直接把整层串联成 1 个迭代器
       // -----------------------------------------------------------------
-      list.push_back(NewTwoLevelFileIterator(
-          new Version::LevelFileNumIterator(icmp_, &c->inputs_[which]),
-          &GetIndexIterator, table_cache_, options));
+      if (can_concatenate(c->inputs_[which])) {
+        list.push_back(NewTwoLevelFileIterator(
+            new Version::LevelFileNumIterator(icmp_, &c->inputs_[which]),
+            &GetIndexIterator, table_cache_, options));
+      } else {
+        report_index_merge_fallback(current_level,
+                                    c->inputs_[which].size());
+        add_individual_index_iterators(c->inputs_[which]);
+      }
     }
   }
 
@@ -2246,6 +2455,7 @@ Compaction* VersionSet::PickCompaction(std::mutex* sv_mtx_within_function) {
   Compaction* c = nullptr;
 
   std::unique_lock<std::mutex> lck(*sv_mtx_within_function);
+  if(space_gc_priority_.load())return nullptr;
   Version* current_snap = current_.load();
 
   // 🌟 智能 Fallback 轮询机制
@@ -2256,7 +2466,8 @@ Compaction* VersionSet::PickCompaction(std::mutex* sv_mtx_within_function) {
     if (level_score >= 1.0) {
       
       // 🛡️ 终极防线：直接检查全局层级锁！
-      if (level_is_locked_[level].load(std::memory_order_acquire)) {
+      if (level_is_locked_[level].load(std::memory_order_acquire) ||
+          (level+1<config::kNumLevels && level_is_locked_[level+1].load(std::memory_order_acquire))) {
           continue; // 该层已被 DataAlignment 或另一个 IndexMerge 锁定，智能降级！
       }
 

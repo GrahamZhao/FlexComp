@@ -20,8 +20,11 @@ class Logger;
 class Snapshot;
 // The size for one SStable chunk
 //static size_t RDMA_WRITE_BLOCK = 2*1024*1024;
-// default 8 8  1
+// A BACS SST keeps its data and its per-key index in FlushBuffer slots.
+// Use 8 MiB physical slots; preserve the builder capacity checks.
 #define RDMA_WRITE_BLOCK  (8*1024*1024ULL)
+// Keep pool growth at 2 GiB independently of the physical slot size.
+#define RDMA_WRITE_POOL_SIZE  (2*1024*1024*1024ULL)
 
 #define INDEX_BLOCK_BIG (8*1024*1024ULL)
 #define INDEX_BLOCK_SMALL (384*1024ULL)
@@ -188,14 +191,14 @@ struct TimberSaw_EXPORT Options {
 
   std::vector<std::pair<Slice,Slice>>* ShardInfo = nullptr;// [Lower bound, upper bound)
   std::vector<std::pair<std::string,std::string>>* StringShardInfo = nullptr;// [Lower bound, upper bound)
-  int tiering_max_level = 0; // 0 means no default tiering
+  int tiering_max_level = 2; // Enable tiering through L2.
   // 物理垃圾占比阈值 (默认 40%)。
   // 当组内的 (物理大小 - 逻辑大小) / 物理大小 超过此值时，触发物理对齐。
   double garbage_ratio_threshold = 0.40;
 
-  // 物理跨文件跳转次数阈值 (默认 100万次)。
+  // 物理跨文件跳转次数阈值 (默认 5万次)。
   // 当组内的 Scan 物理退化跳跃次数总和超过此值时，触发物理对齐以拯救读性能。
-  uint64_t jump_count_threshold = 1000000;
+  uint64_t jump_count_threshold = 50000;
 };
 
 // Options that control read operations

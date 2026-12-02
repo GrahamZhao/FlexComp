@@ -48,54 +48,94 @@ RemoteMemTableMetaData::RemoteMemTableMetaData(int side)
     creator_node_id = rdma_mg->node_id;
   }
 }
+void RemoteMemTableMetaData::RetainReferencedParents(
+    const std::vector<std::shared_ptr<RemoteMemTableMetaData>>& inputs,
+    const std::unordered_set<uint64_t>& referenced_files) {
+  std::vector<std::shared_ptr<RemoteMemTableMetaData>> pending = inputs;
+  std::unordered_set<const RemoteMemTableMetaData*> visited;
+  std::unordered_set<uint64_t> retained;
+  while (!pending.empty()) {
+    auto file = std::move(pending.back()); pending.pop_back();
+    if (!visited.insert(file.get()).second) continue;
+    if (file->is_virtual) {
+      pending.insert(pending.end(), file->parent_metas.begin(), file->parent_metas.end());
+      continue;
+    }
+    if (!referenced_files.count(file->number) || !retained.insert(file->number).second) continue;
+    parent_metas.push_back(file);
+    remote_data_mrs.insert(file->remote_data_mrs.begin(), file->remote_data_mrs.end());
+    remote_dataindex_mrs.insert(file->remote_dataindex_mrs.begin(), file->remote_dataindex_mrs.end());
+    remote_filter_mrs.insert(file->remote_filter_mrs.begin(), file->remote_filter_mrs.end());
+    physical_size += file->physical_size;
+  }
+  if (retained.size() != referenced_files.size()) {
+    std::fprintf(stderr, "[GC FATAL] output references a physical file without an owner\n");
+    std::abort();
+  }
+}
+
+uint64_t RemoteMemTableMetaData::DataPayloadBytes() const {
+  uint64_t bytes=0;
+  for(const auto& mr:remote_data_mrs)bytes+=mr.second->length;
+  return bytes;
+}
+
+PayloadGarbageFile RemoteMemTableMetaData::GarbageAccountingFile() const {
+  PayloadGarbageFile result;
+  result.valid=table_type==byte_addressable;
+  if(!is_virtual) {
+    const uint64_t bytes=DataPayloadBytes();
+    result.references.push_back({number,bytes,bytes});
+    return result;
+  }
+  uint64_t referenced=0;
+  std::unordered_set<uint64_t> seen;
+  for(const auto& owner:parent_metas) {
+    if(!seen.insert(owner->number).second)continue;
+    auto it=referenced_source_bytes.find(owner->number);
+    if(owner->is_virtual || it==referenced_source_bytes.end()) {
+      result.valid=false;continue;
+    }
+    result.references.push_back({owner->number,owner->DataPayloadBytes(),it->second});
+    referenced+=it->second;
+  }
+  result.valid=result.valid && referenced==file_size && seen.size()==referenced_source_bytes.size();
+  return result;
+}
+
+uint64_t RemoteMemTableMetaData::AllocatedSlotBytes() const {
+  uint64_t bytes=0;
+  for(const auto& mr:remote_data_mrs)
+    bytes+=mn_allocation_id ? AlignmentDataCapacity(mr.second->length) : RDMA_WRITE_BLOCK;
+  for(const auto& mr:remote_dataindex_mrs)
+    bytes+=mn_allocation_id ? AlignmentIndexCapacity(mr.second->length) : RDMA_WRITE_BLOCK;
+  if(!remote_filter_mrs.empty())bytes+=remote_filter_mrs.size()*rdma_mg->name_to_chunksize.at(FilterChunk);
+  return bytes;
+}
+
 RemoteMemTableMetaData::~RemoteMemTableMetaData() {
-  // 压测阶段如果偶发 size != 1，可以暂时注释掉 assert，防止被强杀
-  // assert(remote_dataindex_mrs.size() == 1); 
-  assert(this_machine_type == 0 || this_machine_type == 1);
-
-  // 清理 Cache 的动作照常进行（不管物理内存是否移交，该出局的元数据还是得出局）
   if (this_machine_type == 0 && table_cache != nullptr) {
-      table_cache->Evict(number, creator_node_id);
+    table_cache->Evict(number, creator_node_id);
   }
+  // Virtual maps borrow descriptors. Strong parent references retain the
+  // physical owners until old Versions, iterators and copy tasks all exit.
+  if (is_virtual) return;
 
-  // 🌟 护城河 1：虚拟表绝对不释放底层物理内存
-  if (is_virtual) {
-      return; 
+  if (this_machine_type == 0 && !borrowed_remote_maps && mn_allocation_id != 0) {
+    rdma_mg->ReleaseAlignmentAllocationRPC(shard_target_node_id, mn_allocation_id);
+  } else if (this_machine_type == 0 && !borrowed_remote_maps &&
+             creator_node_id == rdma_mg->node_id) {
+    // Flush allocations belong to this CN's remote bitmap, not the MN pool.
+    bool ok = Remote_blocks_deallocate(remote_data_mrs, FlushBuffer);
+    ok = Remote_blocks_deallocate(remote_dataindex_mrs, FlushBuffer) && ok;
+    ok = Remote_blocks_deallocate(remote_filter_mrs, FilterChunk) && ok;
+    if (!ok) { std::fprintf(stderr, "[GC FATAL] invalid remote slot release\n"); std::abort(); }
+    return;
   }
-
-  // 🌟 护城河 2：所有权移交（免死金牌）！
-  // 如果 memory_delegated 被置为 true，说明底层的 ibv_mr* 已经被新生成的 SSTable 接管了
-  // 此时立刻 return，坚决斩断后续任何对 RDMA 指针的 delete 或 deallocate 动作！
-  if (memory_delegated.load(std::memory_order_acquire)) {
-      return; 
-  }
-
-  // ============== 以下是真正的物理释放逻辑 ==============
-  if (this_machine_type == 0) {
-    if (creator_node_id == rdma_mg->node_id){
-      if(Remote_blocks_deallocate(remote_data_mrs, FlushBuffer) &&
-         Remote_blocks_deallocate(remote_dataindex_mrs, FlushBuffer) &&
-         Remote_blocks_deallocate(remote_filter_mrs, FilterChunk)){
-        DEBUG("Remote blocks deleted successfully\n");
-      } else {
-        DEBUG("Remote memory collection not found\n");
-        // assert(false); // 强烈建议在极端压测时屏蔽这行，防止微小的时序差异导致全盘崩溃
-      }
-    } else {
-      Prepare_Batch_Deallocate();
-    }
-  } else if (this_machine_type == 1) {
-    // 现在 MN 也能受到免死金牌的保护了！
-    for (auto it = remote_data_mrs.begin(); it != remote_data_mrs.end(); it++){
-      delete it->second;
-    }
-    for (auto it = remote_dataindex_mrs.begin(); it != remote_dataindex_mrs.end(); it++){
-      delete it->second;
-    }
-    for (auto it = remote_filter_mrs.begin(); it != remote_filter_mrs.end(); it++){
-      delete it->second;
-    }
-  }
+  // MN outputs and decoded borrowers own their local MR descriptors only.
+  Local_blocks_deallocate(remote_data_mrs);
+  Local_blocks_deallocate(remote_dataindex_mrs);
+  Local_blocks_deallocate(remote_filter_mrs);
 }
 void RemoteMemTableMetaData::EncodeTo(std::string* dst) const {
   PutFixed64(dst, level);
@@ -145,6 +185,7 @@ void RemoteMemTableMetaData::EncodeTo(std::string* dst) const {
 //  size_t
 }
 Status RemoteMemTableMetaData::DecodeFrom(Slice& src) {
+  borrowed_remote_maps = true;
 #ifndef NDEBUG
   Slice debug_src = src;
 #endif

@@ -1,3 +1,5 @@
+#include "util/scan_rdma_stats.h"
+#include "util/flexcomp_stats.h"
 #include "util/timer.h"
 #include "util/ycsb.h"
 #include <cmath>
@@ -5,9 +7,15 @@
 #include <gperftools/profiler.h>
 #include <sys/types.h>
 #include <atomic>
+#include <chrono>
+#include <cerrno>
+#include <ctime>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <malloc.h>
+#include <sstream>
 #include <random>
 
 #include "TimberSaw/cache.h"
@@ -37,7 +45,7 @@ static int FLAGS_reads = -1;
 static int FLAGS_threads = 1;
 
 // Size of each value
-static int FLAGS_value_size = 488;
+static int FLAGS_value_size = 400;
 // Size of each value
 static int FLAGS_key_size = 24;
 // Arrange to generate values that shrink to this fraction of
@@ -200,6 +208,42 @@ thread_local uint64_t thread_finish_coros;
 atomic<uint64_t> finish_thread_count;
 
 atomic<uint64_t> load_count;
+
+// update-only stability experiment: time-based RUN + post-run observation.
+static uint64_t g_run_seconds = 0;
+static uint64_t g_post_run_seconds = 0;
+static std::atomic<uint64_t> g_run_deadline_ns{0};
+static uint64_t g_update_rate_per_cn = 0;
+static uint64_t g_pacing_start_ns = 0;
+static std::atomic<uint64_t> g_pacing_ticket{0};
+static std::atomic<uint64_t> g_run_ops{0};
+static std::atomic<uint64_t> g_load_key_count{0};
+static std::atomic<uint64_t> g_load_key_container_bytes{0};
+static std::atomic<uint64_t> g_load_key_char_capacity_bytes{0};
+static std::atomic<uint64_t> g_update_failures{0};
+static std::atomic<int> g_phase{0};  // 0 load, 1 run, 2 post_run
+static std::atomic<bool> g_stats_stop{false};
+
+static uint64_t MonoNanos() {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + ts.tv_nsec;
+}
+static bool WaitForUpdateSlot() {
+  if (g_update_rate_per_cn == 0) return true;
+  const uint64_t ticket = g_pacing_ticket.fetch_add(1, std::memory_order_relaxed);
+  const uint64_t target = g_pacing_start_ns + (ticket * 1000000000ull) / g_update_rate_per_cn;
+  if (target >= g_run_deadline_ns.load(std::memory_order_relaxed)) return false;
+  const struct timespec when = {static_cast<time_t>(target / 1000000000ull),
+                               static_cast<long>(target % 1000000000ull)};
+  while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &when, nullptr) == EINTR) {}
+  return MonoNanos() < g_run_deadline_ns.load(std::memory_order_relaxed);
+}
+static uint64_t WallMillis() {
+  struct timespec ts;
+  clock_gettime(CLOCK_REALTIME, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1000ull + ts.tv_nsec / 1000000;
+}
 uint64_t rdma_cnt[MAX_THREAD_NUM][MAX_MACHINE_NUM];
 uint64_t rdma_bw[MAX_THREAD_NUM][MAX_MACHINE_NUM];
 
@@ -506,20 +550,39 @@ void do_transaction(int th_id, Slice &key, RandomGenerator &a)
     {
         Value value = 12;
         s = db_->Put(write_options_, key, a.Generate(FLAGS_value_size));
+        if (!s.ok()) g_update_failures.fetch_add(1, std::memory_order_relaxed);
     }
     if (record.type == util::SCAN)
     {
+        TimberSaw::ScanRdmaScope scan_stats(th_id, record.scan_len);
         std::vector<std::string> results;
         Iterator *iter = db_->NewIterator(options, key);
-        iter->Seek(key);
+        {
+            TimberSaw::ScanRdmaPhaseScope seek_phase(TimberSaw::ScanRdmaPhase::Seek);
+            iter->Seek(key);
+        }
+        TimberSaw::ScanRdmaStats::CaptureSeekChildren();
         int count = 0;
         while (iter->Valid() && count < record.scan_len)
         {
-            results.push_back(iter->value().data());
-            iter->Next();
+            Slice value;
+            {
+                TimberSaw::ScanRdmaPhaseScope value_phase(TimberSaw::ScanRdmaPhase::Value);
+                value = iter->value();
+            }
+            // A lazy value read may fail after positioning succeeded. Do not
+            // append an empty/stale result or advance past that failure.
+            if (!iter->status().ok()) break;
+            results.emplace_back(value.data(), value.size());
+            {
+                TimberSaw::ScanRdmaPhaseScope next_phase(TimberSaw::ScanRdmaPhase::Next);
+                iter->Next();
+            }
             count++;
         }
+        const Status scan_status = iter->status();
         delete iter;
+        scan_stats.Finish(count, scan_status.ok());
     }
     if (record.type == util::READMODIFYWRITE)
     {
@@ -530,6 +593,7 @@ void do_transaction(int th_id, Slice &key, RandomGenerator &a)
         s = db_->Put(write_options_, key, a.Generate(FLAGS_value_size));
     }
 
+    g_run_ops.fetch_add(1, std::memory_order_relaxed);
 #ifdef DMTREE_LATENCY
     finish_latency_measurement(th_id);
 #endif
@@ -631,33 +695,18 @@ uint64_t thread_load(uint64_t start, uint64_t num_ops, int th_id)
     return count;
 }
 
+// Both experiments begin RUN immediately after the shared LOAD barrier.
+// Keep this helper inert so future callers cannot accidentally warm GETs.
 uint64_t thread_warm(uint64_t start, uint64_t num_ops)
 {
-    std::unique_ptr<char[]> key_guard;
-    Slice key = AllocateKey(&key_guard, FLAGS_key_size);
-    RandomGenerator a;
-    ReadOptions options;
-
-    cout << "warm range: [" << start << "," << start + num_ops << "]"
-         << std::endl;
-    uint64_t count = 0;
-
-    for (uint64_t i = 0; i < num_ops; ++i)
-    {
-        auto k = build_key_str(start + i);
-        key.Reset(k.c_str(), FLAGS_key_size);
-        string value;
-        if (!db_->Get(options, key, &value).ok())
-        {
-            // cout << "Not find " << key.ToString().c_str() << std::endl;
-        }
-        count++;
-    }
-    return count;
+    (void)start;
+    (void)num_ops;
+    return 0;
 }
 
 uint64_t thread_run(const uint64_t num_ops, const uint64_t tran_ops, int th_id)
 {
+    TimberSaw::ScanRdmaStats::BeginThread(th_id);
     // dmv->registerThread();
     uint64_t count = 0;
 
@@ -669,13 +718,29 @@ uint64_t thread_run(const uint64_t num_ops, const uint64_t tran_ops, int th_id)
     Slice key = AllocateKey(&key_guard, FLAGS_key_size);
     RandomGenerator a;
 
-    for (uint64_t i = 0; i < num_ops; ++i)
-    {
-        do_transaction(th_id, key, a);
-        count++;
+    if (g_run_seconds == 0) {
+        for (uint64_t i = 0; i < num_ops; ++i)
+        {
+            do_transaction(th_id, key, a);
+            count++;
+        }
+    } else {
+        // Time-based RUN: repeat the key quota until the shared deadline.
+        while (MonoNanos() < g_run_deadline_ns.load(std::memory_order_relaxed))
+        {
+            for (uint64_t i = 0; i < num_ops; ++i)
+            {
+                if (!WaitForUpdateSlot()) break;
+                do_transaction(th_id, key, a);
+                count++;
+                if ((i & 2047) == 2047 &&
+                    MonoNanos() >= g_run_deadline_ns.load(std::memory_order_relaxed)) break;
+            }
+        }
     }
 #endif
-    assert(count == num_ops);
+    TimberSaw::ScanRdmaStats::FlushThread();
+    assert(g_run_seconds != 0 || count == num_ops);
     return count;
 }
 
@@ -773,11 +838,136 @@ void Open()
     }
 }
 
+// Diagnostic only: distinguish fixed workload buffers from allocator/engine growth.
+static uint64_t XmlSize(const std::string& xml, const char* tag) {
+  size_t p = xml.rfind(tag);
+  if (p == std::string::npos) return 0;
+  p = xml.find("size=\"", p);
+  return p == std::string::npos ? 0 : std::strtoull(xml.c_str() + p + 6, nullptr, 10);
+}
+static std::string AllocatorMemoryJSON() {
+  char* buffer = nullptr;
+  size_t size = 0;
+  FILE* stream = open_memstream(&buffer, &size);
+  if (stream == nullptr) return "{\"available\":false}";
+  const int rc = malloc_info(0, stream);
+  const int close_rc = std::fclose(stream);
+  if (rc != 0 || close_rc != 0 || buffer == nullptr) {
+    std::free(buffer);
+    return "{\"available\":false}";
+  }
+  const std::string xml(buffer, size);
+  std::free(buffer);
+  const uint64_t heap = XmlSize(xml, "<system type=\"current\"");
+  const uint64_t fast = XmlSize(xml, "<total type=\"fast\"");
+  const uint64_t rest = XmlSize(xml, "<total type=\"rest\"");
+  const uint64_t mapped = XmlSize(xml, "<total type=\"mmap\"");
+  const uint64_t free_bytes = fast + rest;
+  std::ostringstream out;
+  out << "{\"available\":true,\"heap_system_bytes\":" << heap
+      << ",\"heap_free_bytes\":" << free_bytes
+      << ",\"mmap_allocated_bytes\":" << mapped
+      << ",\"allocated_including_overhead_estimate_bytes\":"
+      << ((heap > free_bytes ? heap - free_bytes : 0) + mapped) << '}';
+  return out.str();
+}
+static std::string ProcessMemoryJSON() {
+  std::ifstream input("/proc/self/status");
+  std::string line;
+  std::ostringstream out;
+  out << '{'; bool first = true;
+  while (std::getline(input, line)) {
+    const size_t pos = line.find(':');
+    if (pos == std::string::npos) continue;
+    const std::string name = line.substr(0, pos);
+    if (name != "VmRSS" && name != "VmHWM" && name != "RssAnon" &&
+        name != "RssFile" && name != "RssShmem" && name != "VmSize") continue;
+    if (!first) out << ','; first = false;
+    out << '"' << name << "_bytes\":"
+        << (std::strtoull(line.c_str() + pos + 1, nullptr, 10) * 1024ull);
+  }
+  out << '}'; return out.str();
+}
+static std::string EngineMemoryJSON() {
+  std::string text;
+  if (!db_->GetProperty("TimberSaw.memory-usage-breakdown", &text))
+    return "{\"available\":false}";
+  std::istringstream input(text); std::string line;
+  std::ostringstream out; out << "{\"available\":true";
+  while (std::getline(input, line)) {
+    const size_t begin = line.find_first_not_of(' '), colon = line.find(':');
+    if (begin == std::string::npos || colon == std::string::npos) continue;
+    const std::string key = line.substr(begin, colon - begin);
+    if (key != "memtable_bytes" && key != "mutable_memtable_bytes" &&
+        key != "immutable_memtable_bytes" && key != "table_cache_entries" &&
+        key != "table_cache_local_bytes" && key != "data_cache_bytes" &&
+        key != "total_tracked_bytes") continue;
+    out << ",\"" << key << "\":"
+        << std::strtoull(line.c_str() + colon + 1, nullptr, 10);
+  }
+  out << '}'; return out.str();
+}
+static std::string WorkloadMemoryJSON() {
+  const uint64_t containers = g_load_key_container_bytes.load();
+  const uint64_t chars = g_load_key_char_capacity_bytes.load();
+  std::ostringstream out;
+  out << "{\"precomputed_key_count\":" << all_keys.size()
+      << ",\"precomputed_key_size_bytes\":" << all_keys.size() * sizeof(uint64_t)
+      << ",\"precomputed_key_capacity_bytes\":" << all_keys.capacity() * sizeof(uint64_t)
+      << ",\"load_key_count\":" << g_load_key_count.load()
+      << ",\"load_key_container_capacity_bytes\":" << containers
+      << ",\"load_key_char_capacity_bytes\":" << chars
+      << ",\"fixed_key_storage_capacity_bytes\":"
+      << all_keys.capacity() * sizeof(uint64_t) + containers + chars
+      << ",\"string_object_bytes\":" << sizeof(std::string)
+      << ",\"generator_count\":" << num_threads
+      << ",\"generator_object_bytes_each\":" << sizeof(util::ScrambledZipfianGenerator)
+      << '}'; return out.str();
+}
+
+static std::string UpdateSpacePayload(const char* phase) {
+  const uint64_t sample_begin_ms = WallMillis();
+  std::string space, mem;
+  db_->GetProperty("TimberSaw.version-space", &space);
+  db_->GetProperty("TimberSaw.approximate-memory-usage", &mem);
+  std::string remote = rdma_mg->RemotePoolUsageJSON();
+  const std::string local = rdma_mg->LocalPoolUsageJSON();
+  const std::string workload_memory = WorkloadMemoryJSON();
+  const std::string allocator_memory = AllocatorMemoryJSON();
+  const std::string engine_memory = EngineMemoryJSON();
+  const std::string process_memory = ProcessMemoryJSON();
+  return "{\"phase\":\"" + std::string(phase) +
+      "\",\"unix_ms\":" + std::to_string(WallMillis()) +
+      ",\"sample_begin_unix_ms\":" + std::to_string(sample_begin_ms) +
+      ",\"run_ops\":" + std::to_string(g_run_ops.load()) +
+      ",\"update_failures\":" + std::to_string(g_update_failures.load()) +
+      ",\"cn_tracked_bytes\":" + (mem.empty() ? "0" : mem) +
+      ",\"remote_pools\":" + remote +
+      ",\"cn_local_rdma_pools\":" + local +
+      ",\"workload_memory\":" + workload_memory +
+      ",\"allocator_memory\":" + allocator_memory +
+      ",\"engine_memory\":" + engine_memory +
+      ",\"process_memory\":" + process_memory +
+      ",\"version\":" + (space.empty() ? "null" : space) + "}";
+}
+
+static void StatsSnapshotLoop() {
+  const uint64_t node = TimberSaw::RDMA_Manager::node_id;
+  static const char* kPhase[] = {"load", "run", "post_run"};
+  while (!g_stats_stop.load(std::memory_order_relaxed)) {
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    if (g_stats_stop.load(std::memory_order_relaxed)) break;
+    if (!TimberSaw::FlexCompStats::LoggingEnabled()) continue;
+    std::string payload = UpdateSpacePayload(kPhase[g_phase.load()]);
+    TimberSaw::FlexCompStats::Get().RecordPayload(node, "cn_space_snapshot", payload);
+  }
+}
+
 int main(const int argc, const char *argv[])
 {
-    if (argc < 5) {
+    if (argc < 8) {
         fprintf(stderr,
-                "Usage: %s <threads> <coros> <workload> <distribution>\n", argv[0]);
+                "Usage: %s <threads> <coros> <workload> <distribution> <load_ops> <run_ops> <node_id> [value_size]\n", argv[0]);
         exit(1);
     }
 
@@ -794,6 +984,18 @@ int main(const int argc, const char *argv[])
     perload_ops = stoi(argv[5]);
     tran_ops = stoi(argv[6]);
     TimberSaw::RDMA_Manager::node_id = stoi(argv[7]);
+    if (argc >= 9) FLAGS_value_size = stoi(argv[8]);
+    if (const char* v = std::getenv("FLEXCOMP_RUN_SECONDS")) g_run_seconds = std::strtoull(v, nullptr, 10);
+    if (const char* v = std::getenv("FLEXCOMP_UPDATE_RATE_PER_CN")) g_update_rate_per_cn = std::strtoull(v, nullptr, 10);
+    if (const char* v = std::getenv("FLEXCOMP_POST_RUN_SECONDS")) g_post_run_seconds = std::strtoull(v, nullptr, 10);
+    if (!TimberSaw::ScanRdmaStats::Initialize(TimberSaw::RDMA_Manager::node_id)) {
+        return 1;
+    }
+    std::printf("[FlexCompConfig] node_id=%u key_bytes=%d value_bytes=%d flush_buffer_bytes=%llu\n",
+        static_cast<unsigned>(TimberSaw::RDMA_Manager::node_id), FLAGS_key_size,
+        FLAGS_value_size, static_cast<unsigned long long>(RDMA_WRITE_BLOCK));
+    std::fflush(stdout);
+    TimberSaw::FlexCompStats::Get().PrintSnapshot(TimberSaw::RDMA_Manager::node_id);
 
     if(!loadKeysFromFile("entry.data")) {
         saveKeysToFile("entry.data");
@@ -822,6 +1024,7 @@ int main(const int argc, const char *argv[])
         fprintf(stderr, "🚨 FATAL: RDMA Manager not ready or no compute nodes!\n");
         exit(1);
     }
+    std::thread stats_thread(StatsSnapshotLoop);
 
     // ========================================================================
     // STAGE 1: Multi-threaded Loading
@@ -854,6 +1057,12 @@ int main(const int argc, const char *argv[])
         uint64_t count = (i == num_threads - 1) ?
                          (perload_ops / cn_num) - (i * ops_per_thread) : ops_per_thread;
         load_keys_by_thread.emplace_back(build_shuffled_load_keys(start, count));
+        const auto& keys = load_keys_by_thread.back();
+        uint64_t chars = 0;
+        for (const auto& k : keys) chars += k.capacity() + 1;
+        g_load_key_count.fetch_add(keys.size());
+        g_load_key_container_bytes.fetch_add(keys.capacity() * sizeof(std::string));
+        g_load_key_char_capacity_bytes.fetch_add(chars);
     }
 
     uint64_t total_load_sum = 0;
@@ -873,28 +1082,7 @@ int main(const int argc, const char *argv[])
     rdma_mg->sync_with_computes_Cside();
     reset(); 
 
-    // ========================================================================
-    // STAGE 2: Warming Cache
-    // ========================================================================
-    cout << "--- Starting Warmup Stage ---" << endl;
-    actual_ops.clear();
-    int warm_threads = 72; 
-    uint64_t warm_ops_per_thread = (perload_ops / cn_num) / warm_threads;
-    
-    for (int i = 0; i < warm_threads; ++i) {
-        uint64_t start = load_base + i * warm_ops_per_thread;
-        uint64_t count = (i == warm_threads - 1) ? 
-                         (perload_ops / cn_num) - (i * warm_ops_per_thread) : warm_ops_per_thread;
-        actual_ops.emplace_back(async(launch::async, thread_warm, start, count));
-    }
-    for (auto &n : actual_ops) n.get();
-    actual_ops.clear(); 
-    
-    cout << "DEBUG: Warmup futures fully collected and cleared." << endl;
-    cout.flush();
-    
-    rdma_mg->sync_with_computes_Cside();
-    reset();
+    cout << "--- GET warmup disabled: 0 operations; RUN follows LOAD barrier ---" << endl;
 
     // ========================================================================
     // STAGE 3: Running Transactions (Run)
@@ -902,13 +1090,28 @@ int main(const int argc, const char *argv[])
     cout << "--- Starting Multi-threaded Transaction Stage (" << num_threads << " threads) ---" << endl;
     cout.flush();
 
+    const bool verify_gc_reads = std::getenv("FLEXCOMP_VERIFY_GC_READS") != nullptr;
+    std::unique_ptr<Iterator> gc_pinned_iterator;
+    if (verify_gc_reads) {
+        const auto first_key = build_key_str(load_base);
+        gc_pinned_iterator.reset(db_->NewIterator(ReadOptions(), Slice(first_key)));
+        gc_pinned_iterator->Seek(Slice(first_key));
+    }
+
     actual_ops.clear();
     utils::Timer<double> run_timer;
     run_timer.Start();
+    g_phase.store(1);
+    g_pacing_start_ns = MonoNanos();
+    if (g_run_seconds > 0) g_run_deadline_ns.store(g_pacing_start_ns + g_run_seconds * 1000000000ull);
+    TimberSaw::FlexCompStats::Get().RecordPayload(TimberSaw::RDMA_Manager::node_id, "run_start_snapshot", UpdateSpacePayload("run_start"));
 
     // 🌟 3. 启动并行 Run 线程
+    const uint64_t node_run_ops = tran_ops / cn_num +
+        (compute_node_idx < tran_ops % cn_num ? 1 : 0);
     for (int i = 0; i < num_threads; ++i) {
-        uint64_t ops = (tran_ops / cn_num) / num_threads;
+        const uint64_t ops = node_run_ops / num_threads +
+            (static_cast<uint64_t>(i) < node_run_ops % num_threads ? 1 : 0);
         actual_ops.emplace_back(async(launch::async, thread_run, ops, tran_ops, i));
     }
 
@@ -916,9 +1119,26 @@ int main(const int argc, const char *argv[])
     for (auto &n : actual_ops) total_run_sum += n.get();
     
     double run_duration = run_timer.End();
+    g_phase.store(2);
+    TimberSaw::FlexCompStats::Get().RecordPayload(TimberSaw::RDMA_Manager::node_id, "foreground_stop_snapshot", UpdateSpacePayload("foreground_stop"));
+    TimberSaw::ScanRdmaStats::PrintSummary();
+    cout << "Run Finished. Ops: " << total_run_sum << endl;
     cout << "--- Transaction Stage Finished --- " << endl;
 
     rdma_mg->sync_with_computes_Cside();
+    g_phase.store(2);
+    {
+      TimberSaw::FlexCompStats::Get().RecordPayload(TimberSaw::RDMA_Manager::node_id, "run_end_snapshot", UpdateSpacePayload("run_end"));
+      std::string space;
+      db_->GetProperty("TimberSaw.version-space", &space);
+      std::cout << "[Update30] run-end version-space: " << space << std::endl;
+    }
+    if (g_post_run_seconds > 0) {
+      std::cout << "--- Post-run observation window: " << g_post_run_seconds
+                << " s (no foreground writes) ---" << std::endl;
+      const uint64_t post_deadline = MonoNanos() + g_post_run_seconds * 1000000000ull;
+      while (MonoNanos() < post_deadline) std::this_thread::sleep_for(std::chrono::seconds(1));
+    }
 #ifdef DMTREE_LATENCY
     run_latency_stats = collect_latency_stats(num_threads);
 #endif
@@ -926,6 +1146,53 @@ int main(const int argc, const char *argv[])
     // ========================================================================
     // Final Statistics Output
     // ========================================================================
+    if (verify_gc_reads) {
+        const uint64_t loaded = perload_ops / cn_num;
+        uint64_t gets = 0, scan_keys = 0, pinned_keys = 0;
+        const auto fail = [](const char* what) {
+            std::fprintf(stderr, "[GC READ CHECK FAILED] %s\n", what);
+            std::abort();
+        };
+        for (uint64_t i = 0; i < 512; ++i) {
+            const auto k = build_key_str(load_base + i * loaded / 512);
+            std::string value;
+            if (!db_->Get(ReadOptions(), Slice(k), &value).ok() || value.size() != FLAGS_value_size)
+                fail("Get missing key or wrong value size");
+            ++gets;
+        }
+        for (uint64_t i = 0; i < 16; ++i) {
+            // NewIterator(key) scans one shard. Sample inside each range,
+            // not 32 keys before a shard boundary.
+            const uint64_t begin = load_base + (2 * i + 1) * loaded / 32;
+            const auto k = build_key_str(begin);
+            std::unique_ptr<Iterator> it(db_->NewIterator(ReadOptions(), Slice(k)));
+            it->Seek(Slice(k));
+            for (uint64_t j = 0; j < 128; ++j) {
+                const auto expected = build_key_str(begin + j);
+                if (!it->Valid() || it->key() != Slice(expected) || it->value().size() != FLAGS_value_size) {
+                    std::fprintf(stderr, "GC scan mismatch sample=%llu offset=%llu valid=%u expected=%s actual=%s value_size=%zu\n",
+                        (unsigned long long)i, (unsigned long long)j, it->Valid(), expected.c_str(),
+                        it->Valid() ? it->key().ToString().c_str() : "<end>",
+                        it->Valid() ? it->value().size() : 0);
+                    fail("fresh iterator key order or value size");
+                }
+                ++scan_keys; it->Next();
+            }
+            if (!it->status().ok()) fail("fresh iterator status");
+        }
+        for (uint64_t j = 0; j < 128; ++j) {
+            const auto expected = build_key_str(load_base + j);
+            if (!gc_pinned_iterator->Valid() || gc_pinned_iterator->key() != Slice(expected) ||
+                gc_pinned_iterator->value().size() != FLAGS_value_size)
+                fail("iterator retained across updates");
+            ++pinned_keys; gc_pinned_iterator->Next();
+        }
+        if (!gc_pinned_iterator->status().ok()) fail("pinned iterator status");
+        gc_pinned_iterator.reset();
+        std::printf("[GC READ CHECK PASS] gets=%llu fresh_scan_keys=%llu pinned_scan_keys=%llu\n",
+                    (unsigned long long)gets, (unsigned long long)scan_keys, (unsigned long long)pinned_keys);
+    }
+
     const double load_mops = total_load_sum / load_duration / 1e6;
     const double run_mops = total_run_sum / run_duration / 1e6;
     cout << "\n------------------ Final Results ------------------" << endl;
@@ -964,18 +1231,6 @@ int main(const int argc, const char *argv[])
          << " | Max: " << run_latency_stats.max_latency_us << " us" << endl;
 #endif
 
-    uint64_t rdma_count = 0;
-    uint64_t rdma_bandwidth = 0;
-    for (int i = 0; i < MAX_THREAD_NUM; ++i) {
-        for (int j = 0; j < MAX_MACHINE_NUM; j++) {
-            rdma_count += rdma_cnt[i][j];
-            rdma_bandwidth += rdma_bw[i][j];
-        }
-    }
-    printf("Total RDMA count: %lu\n", rdma_count);
-    printf("Run Stage RDMA IOPS (MOPS): %lf\n", rdma_count / run_duration / 1e6);
-    printf("Run Stage RDMA BW (Gbps): %lf\n", rdma_bandwidth * 8 / run_duration / (1024.0 * 1024.0 * 1024.0));
-
 #ifdef DMTREE_MEMORY_USAGE
     std::string memory_usage_breakdown;
     if (db_ != nullptr &&
@@ -994,6 +1249,15 @@ int main(const int argc, const char *argv[])
             builder_[i] = nullptr;
         }
     }
+    {
+      TimberSaw::FlexCompStats::Get().RecordPayload(TimberSaw::RDMA_Manager::node_id, "final_snapshot", UpdateSpacePayload("final"));
+      std::string space;
+      db_->GetProperty("TimberSaw.version-space", &space);
+      std::cout << "[Update30] final version-space: " << space << std::endl;
+    }
+    g_stats_stop.store(true);
+    stats_thread.join();
+    TimberSaw::FlexCompStats::Get().PrintSnapshot(TimberSaw::RDMA_Manager::node_id);
     cout << "Benchmark Finished Successfully!" << endl;
     return 0;
 }

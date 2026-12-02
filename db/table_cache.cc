@@ -373,6 +373,10 @@ Status TableCache::FindTable_MemorySide(
 }
 
 // zqy
+static void ReleaseIteratorMetadata(void* pin, void*) {
+  delete static_cast<std::shared_ptr<RemoteMemTableMetaData>*>(pin);
+}
+
 Iterator* TableCache::NewIndexIterator(
     const ReadOptions& options,
     const std::shared_ptr<RemoteMemTableMetaData>& remote_table, Table** tableptr) {
@@ -394,6 +398,8 @@ Iterator* TableCache::NewIndexIterator(
 //  Iterator* result = table->NewSEQIterator(options);
 //#endif
   result->RegisterCleanup(&UnrefEntry, cache_, handle);
+  result->RegisterCleanup(&ReleaseIteratorMetadata,
+      new std::shared_ptr<RemoteMemTableMetaData>(remote_table), nullptr);
   if (tableptr != nullptr) {
     *tableptr = table;
   }
@@ -421,6 +427,8 @@ Iterator* TableCache::NewIterator(
 //  Iterator* result = table->NewSEQIterator(options);
 //#endif
   result->RegisterCleanup(&UnrefEntry, cache_, handle);
+  result->RegisterCleanup(&ReleaseIteratorMetadata,
+      new std::shared_ptr<RemoteMemTableMetaData>(remote_table), nullptr);
   if (tableptr != nullptr) {
     *tableptr = table;
   }

@@ -1,3 +1,4 @@
+#include "util/flexcomp_stats.h"
 //
 // Created by ruihong on 6/12/22.
 //
@@ -168,6 +169,26 @@ const Snapshot* DBImpl_Sharding::GetSnapshot() {
 void DBImpl_Sharding::ReleaseSnapshot(const Snapshot* snapshot) {}
 bool DBImpl_Sharding::GetProperty(const Slice& property, std::string* value) {
   value->clear();
+  // This is one process-wide snapshot, not a sum over shards.
+  if (property == Slice("TimberSaw.flexcomp-stats")) {
+    *value = FlexCompStats::Get().Snapshot(RDMA_Manager::node_id);
+    return true;
+  }
+  if (property == Slice("TimberSaw.version-space")) {
+    // Concatenate shard JSON objects; aggregation happens in offline analysis.
+    std::string out = "{\"shards\":[";
+    bool first = true;
+    for (const auto& iter : shards_pool) {
+      std::string shard_value;
+      if (!iter.second->GetProperty(property, &shard_value)) return false;
+      if (!first) out += ',';
+      first = false;
+      out += shard_value;
+    }
+    out += "]}";
+    *value = out;
+    return true;
+  }
   if (property == Slice("TimberSaw.approximate-memory-usage")) {
     unsigned long long total_usage = 0;
     for (const auto& iter : shards_pool) {

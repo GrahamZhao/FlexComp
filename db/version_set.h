@@ -1,3 +1,4 @@
+#include <unordered_set>
 // Copyright (c) 2011 The LevelDB Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
@@ -111,6 +112,8 @@ class Level_Info{
 //};
 class Version {
  public:
+  // Caller holds the DB superversion mutex throughout use.
+  const std::vector<std::shared_ptr<RemoteMemTableMetaData>>& FilesForSpaceGc(int level) const { return levels_[level]; }
 //  Version(const std::shared_ptr<Subversion>& sub_version);
   // Lookup the value for key.  If found, store it in *val and
   // return OK.  Else return a non-OK status.  Fills *stats.
@@ -219,11 +222,6 @@ class Version {
     void Next() override {
       assert(Valid());
       index_++;
-#ifndef NDEBUG
-      if (index_ >= flist_->size()){
-        printf("file iterator invalid\n");
-      }
-#endif
     }
     void Prev() override {
       assert(Valid());
@@ -399,6 +397,8 @@ class VersionSet {
 
   // Return the combined file size of all files at the specified level.
   int64_t NumLevelBytes(int level) const;
+  // Observability: per-level space/garbage and pending-consolidation snapshot.
+  std::string SpaceSnapshotJSON();
 
   // Return the last sequence number.
   uint64_t LastSequence() const { return last_sequence_.load(); }
@@ -455,6 +455,7 @@ class VersionSet {
   Iterator* MakeIndexIterator(Compaction* c);
 
   std::atomic<bool> level_is_locked_[config::kNumLevels]{};
+  std::atomic<bool> space_gc_priority_{false};
 
 //  Iterator* NewIterator(std::shared_ptr<RemoteMemTableMetaData> f);
   // Returns true iff some level needs a compaction.
@@ -671,8 +672,11 @@ class Compaction {
   std::vector<uint64_t> sizes_;
 };
 struct CompactionOutput {
+  std::unordered_set<uint64_t> referenced_source_files;
+  std::unordered_map<uint64_t,uint64_t> referenced_source_bytes;
   uint64_t number;
   uint64_t file_size;
+  uint64_t index_entries = 0;
   InternalKey smallest, largest;
   std::map<uint64_t , ibv_mr*> remote_data_mrs;
   std::map<uint64_t , ibv_mr*> remote_dataindex_mrs;

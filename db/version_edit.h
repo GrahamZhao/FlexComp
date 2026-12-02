@@ -1,3 +1,4 @@
+#include <unordered_set>
 // Copyright (c) 2011 The LevelDB Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
@@ -10,6 +11,7 @@
 #include <vector>
 
 #include "db/dbformat.h"
+#include "util/payload_garbage.h"
 #include "util/rdma.h"
 
 namespace TimberSaw {
@@ -26,6 +28,14 @@ struct RemoteMemTableMetaData {
   RemoteMemTableMetaData(int side);
   //TOTHINK: the garbage collection of the Remote table is not triggered!
   ~RemoteMemTableMetaData();
+  uint64_t AllocatedSlotBytes() const;
+  uint64_t DataPayloadBytes() const;
+  PayloadGarbageFile GarbageAccountingFile() const;
+  // Flatten virtual ancestry and retain only physical files named by the
+  // surviving output handles. Discarded keys must not pin obsolete ancestors.
+  void RetainReferencedParents(
+      const std::vector<std::shared_ptr<RemoteMemTableMetaData>>& inputs,
+      const std::unordered_set<uint64_t>& referenced_files);
   bool Remote_blocks_deallocate(std::map<uint64_t, ibv_mr*>& map, Chunk_type c_type) {
     bool all_success = true;
     for (auto it = map.begin(); it != map.end(); it++) {
@@ -113,14 +123,23 @@ struct RemoteMemTableMetaData {
 
   bool is_virtual = false;
 
-  std::atomic<bool> memory_delegated{false};
+  // Decoded metadata borrows remote memory; only locally created physical
+  // metadata may release allocations. These fields are deliberately not serialized.
+  bool borrowed_remote_maps = false;
+  uint64_t mn_allocation_id = 0;
   std::vector<std::shared_ptr<RemoteMemTableMetaData>> parent_metas;
 
-  uint32_t physical_size = 0;
+  uint64_t physical_size = 0; // Aggregated parents can exceed 4 GiB.
   uint32_t jump_count = 0; // 🌟 新增：记录逻辑相邻但物理不相邻的跳跃次数
   uint8_t sub_level_id = 0; // 🌟 新增：记录子层ID
 
   //std::vector<ibv_mr*> remote_data_mrs
+  // Observability only: retained index entries of a virtual table.
+  // Never read by scheduling; num_entries keeps its existing semantics.
+  // CN-local immutable accounting, built from surviving index handles.
+  // Not serialized: MN only copies payload and returns physical MR lengths.
+  std::unordered_map<uint64_t,uint64_t> referenced_source_bytes;
+  uint64_t virtual_index_entries = 0;
   uint64_t file_size;    // File size in bytes
   size_t num_entries;
   InternalKey smallest;  // Smallest internal key served by table

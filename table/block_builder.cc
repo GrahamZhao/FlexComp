@@ -128,6 +128,11 @@ void BlockBuilder::Add(const Slice& key, const Slice& value) {
     } else {
       restarts_.push_back(heap_buffer_.size()); // ← 堆内存用 heap_buffer_.size()
     }
+    // Start a new restart interval.  Without this reset, counter_ keeps
+    // growing past block_restart_interval: Debug builds abort on the next
+    // entry, while Release builds silently encode every remaining key as a
+    // restart point and unnecessarily inflate the SSTable.
+    counter_ = 0;
   }
   const size_t non_shared = key.size() - shared;
 

@@ -52,6 +52,10 @@ class IteratorWrapper {
     assert(Valid());
     return iter_->value();
   }
+  size_t value_size_hint() const {
+    assert(Valid());
+    return iter_->value_size_hint();
+  }
   // Methods below require iter() != nullptr
   Status status() const {
     assert(iter_);

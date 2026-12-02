@@ -4,8 +4,6 @@
 
 #include "table/two_level_iterator.h"
 
-
-
 namespace TimberSaw {
 
 
@@ -126,7 +124,6 @@ void TwoLevelIterator::InitDataBlock() {
   if (!index_iter_.Valid()) {
     SetDataIterator(nullptr);
 //    valid_ = false;
-    DEBUG_arg("TwoLevelIterator Index block invalid, error: %s\n", status().ToString().c_str());
   } else {
 //    DEBUG("Index block valid\n");
     Slice handle = index_iter_.value();
@@ -163,7 +160,6 @@ TwoLevelFileIterator::TwoLevelFileIterator(Version::LevelFileNumIterator* index_
       data_iter_(nullptr) {}
 
 TwoLevelFileIterator::~TwoLevelFileIterator() {
-    DEBUG_arg("TWOLevelFileIterator destructing, this pointer is %p\n", this);
 };
 
 void TwoLevelFileIterator::Seek(const Slice& target) {
@@ -221,11 +217,9 @@ void TwoLevelFileIterator::SkipEmptyDataBlocksForward() {
     // Move to next block
     if (!index_iter_.Valid()) {
       SetDataIterator(nullptr);
-      DEBUG("index block becomes invalid\n");
 //      valid_ = false;
       return;
     }
-    DEBUG_arg("two level file iterator index iterator move forward. the data iter to be replaced is %p\n", data_iter_.iter());
     index_iter_.Next();
     InitDataBlock();
     if (data_iter_.iter() != nullptr ) data_iter_.SeekToFirst();
@@ -257,7 +251,6 @@ void TwoLevelFileIterator::InitDataBlock() {
     // Not set the iter as nullptr when reaching the end,
     // why not?
     SetDataIterator(nullptr);
-    DEBUG_arg("TwoLevelFileIterator Index block invalid at initing the data block, this pointer: %p\n", this);
 
 //    valid_ = false;
   } else {
@@ -287,7 +280,6 @@ TwoLevelIndexIterator::TwoLevelIndexIterator(Version::LevelFileNumIterator* inde
       data_iter_(nullptr) {}
 
 TwoLevelIndexIterator::~TwoLevelIndexIterator() {
-    DEBUG_arg("TWOLevelFileIterator destructing, this pointer is %p\n", this);
 };
 
 void TwoLevelIndexIterator::Seek(const Slice& target) {
@@ -346,11 +338,9 @@ void TwoLevelIndexIterator::SkipEmptyDataBlocksForward() {
     // Move to next block
     if (!index_iter_.Valid()) {
       SetDataIterator(nullptr);
-      DEBUG("index block becomes invalid\n");
 //      valid_ = false;
       return;
     }
-    DEBUG_arg("two level file iterator index iterator move forward. the data iter to be replaced is %p\n", data_iter_.iter());
     index_iter_.Next();
     InitDataBlock();
     if (data_iter_.iter() != nullptr ) data_iter_.SeekToFirst();
@@ -382,7 +372,6 @@ void TwoLevelIndexIterator::InitDataBlock() {
     // Not set the iter as nullptr when reaching the end,
     // why not?
     SetDataIterator(nullptr);
-    DEBUG_arg("TwoLevelIndexIterator Index block invalid at initing the data block, this pointer: %p\n", this);
 
 //    valid_ = false;
   } else {

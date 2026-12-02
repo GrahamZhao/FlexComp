@@ -4,8 +4,13 @@
 
 #include "table_builder_computeside.h"
 
+#include <algorithm>
 #include "db/dbformat.h"
 #include <cassert>
+#include <cinttypes>
+#include <cstdio>
+#include <cstdlib>
+#include <unistd.h>
 
 namespace TimberSaw {
 //TOthink: how to save the remote mr?
@@ -184,11 +189,71 @@ void TableBuilder_ComputeSide::Add(const Slice& key, const Slice& value) {
   // *   if so then finish the old data to a block make it insert to a new block
   // *   Second, if new block finished, check whether the write buffer can hold a new block size.
   // *           if not, the flush temporal buffer content to the remote memory.
-  const size_t estimated_block_size = r->data_block->CurrentSizeEstimate();
-  // maximize added length to the block is key size + value size + restart point + shared, nonshared, valuesize
-  if (estimated_block_size + key.size() + value.size() +sizeof(size_t) + 3*sizeof(uint32_t) + kBlockTrailerSize >= r->options.block_size) {
+  // The local and remote FlushBuffer allocators divide their registered MRs
+  // into fixed-size slots.  A data block is serialized directly into the
+  // current local slot, so checking capacity only after appending the block is
+  // too late: in Release builds the old assert was removed and the next RDMA
+  // Write could span into an adjacent, independently allocated remote slot.
+  //
+  // Use a conservative upper bound for the next entry before modifying the
+  // Slice-backed buffer.  If the current block plus that entry would not fit
+  // in this FlushBuffer slot, finish and flush the current block first.  This
+  // preserves the existing one-bitmap-slot-per-remote-mr allocation and GC
+  // protocol while guaranteeing that every posted Write stays within 8 MiB.
+  std::shared_ptr<RDMA_Manager> rdma_mg = r->options.env->rdma_mg;
+  const size_t flush_buffer_capacity = std::min(
+      r->local_data_mr[0]->length,
+      rdma_mg->name_to_chunksize.at(FlushBuffer));
+  const size_t next_entry_upper_bound =
+      key.size() + value.size() + sizeof(size_t) + 3 * sizeof(uint32_t) +
+      kBlockTrailerSize;
+  size_t completed_bytes = r->offset - r->offset_last_flushed;
+  size_t estimated_block_size = r->data_block->CurrentSizeEstimate();
+
+  if (completed_bytes > flush_buffer_capacity ||
+      estimated_block_size > flush_buffer_capacity - completed_bytes) {
+    fprintf(stderr,
+            "[RDMA FATAL] TableBuilder local FlushBuffer is already out of "
+            "bounds: completed=%zu current_block=%zu capacity=%zu\n",
+            completed_bytes, estimated_block_size, flush_buffer_capacity);
+    fflush(nullptr);
+    _exit(EXIT_FAILURE);
+  }
+
+  if (next_entry_upper_bound > flush_buffer_capacity) {
+    fprintf(stderr,
+            "[RDMA FATAL] one table entry cannot fit in FlushBuffer: "
+            "entry_upper_bound=%zu capacity=%zu key=%zu value=%zu\n",
+            next_entry_upper_bound, flush_buffer_capacity, key.size(),
+            value.size());
+    fflush(nullptr);
+    _exit(EXIT_FAILURE);
+  }
+
+  if (!r->data_block->empty() &&
+      next_entry_upper_bound >
+          flush_buffer_capacity - completed_bytes - estimated_block_size) {
     UpdateFunctionBLock();
-    if (r->local_data_mr[0]->length - (r->offset - r->offset_last_flushed) < r->options.block_size) {
+    FlushData();
+    completed_bytes = 0;
+    estimated_block_size = r->data_block->CurrentSizeEstimate();
+  }
+
+  // Maximize added length to the block: key, value, restart point, shared,
+  // non-shared, value-size fields, and the block trailer.
+  if (estimated_block_size + next_entry_upper_bound >=
+      r->options.block_size) {
+    UpdateFunctionBLock();
+    completed_bytes = r->offset - r->offset_last_flushed;
+    if (completed_bytes > flush_buffer_capacity) {
+      fprintf(stderr,
+              "[RDMA FATAL] completed data blocks exceed FlushBuffer: "
+              "completed=%zu capacity=%zu\n",
+              completed_bytes, flush_buffer_capacity);
+      fflush(nullptr);
+      _exit(EXIT_FAILURE);
+    }
+    if (flush_buffer_capacity - completed_bytes < r->options.block_size) {
       FlushData();
     }
   }
@@ -434,8 +499,20 @@ void TableBuilder_ComputeSide::FinishFilterBlock(FullFilterBlockBuilder* block, 
 void TableBuilder_ComputeSide::FlushData(){
   Rep* r = rep_;
   size_t msg_size = r->offset - r->offset_last_flushed;
-  ibv_mr* remote_mr = new ibv_mr();
   std::shared_ptr<RDMA_Manager> rdma_mg =  r->options.env->rdma_mg;
+  const size_t flush_buffer_capacity = std::min(
+      r->local_data_mr[0]->length,
+      rdma_mg->name_to_chunksize.at(FlushBuffer));
+  if (msg_size == 0 || msg_size > flush_buffer_capacity) {
+    fprintf(stderr,
+            "[RDMA FATAL] refusing invalid TableBuilder flush: msg_size=%zu "
+            "capacity=%zu offset=%" PRIu64 " last_flushed=%" PRIu64 "\n",
+            msg_size, flush_buffer_capacity, r->offset,
+            r->offset_last_flushed);
+    fflush(nullptr);
+    _exit(EXIT_FAILURE);
+  }
+  ibv_mr* remote_mr = new ibv_mr();
   rdma_mg->Allocate_Remote_RDMA_Slot(*remote_mr, 0, FlushBuffer);
   //TOTHINK: check the logic below.
   // I was thinking that the start represent the oldest outgoing buffer, while the

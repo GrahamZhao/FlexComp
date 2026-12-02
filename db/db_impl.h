@@ -6,6 +6,7 @@
 #define STORAGE_TimberSaw_DB_DB_IMPL_H_
 
 #include "db/dbformat.h"
+#include "util/space_gc_policy.h"
 #include "db/log_writer.h"
 #include "db/snapshot.h"
 #include "db/table_cache.h"
@@ -264,6 +265,19 @@ class DBImpl : public DB{
   bool ShouldTriggerDataAlignment(std::shared_ptr<RemoteMemTableMetaData> meta);
   bool ShouldTriggerGroupDataAlignment(int level, const std::vector<std::shared_ptr<RemoteMemTableMetaData>>& group_metas);
   // 放在 db_impl.cc 的匿名 namespace 里，或者定义在 DBImpl 内部
+  struct SpaceGcTask {
+    DBImpl* db;
+    std::vector<std::shared_ptr<RemoteMemTableMetaData>> files;
+    std::vector<int> levels;
+    SpaceGcEstimate estimate;
+    uint64_t used_before;
+  };
+  void MaybeScheduleSpaceGc();
+  void PlanSpaceGc();
+  static void BGSpaceGcPlan(void*);
+  static void BGSpaceGcRun(void*);
+  std::atomic<bool> space_gc_planner_queued_{false};
+  std::atomic<uint64_t> next_space_gc_plan_us_{0};
   struct AlignmentTaskArgs {
     DBImpl* db;
     std::shared_ptr<RemoteMemTableMetaData> meta;

@@ -71,9 +71,9 @@ class MemTable {
   }
   // Drop reference count.  Delete if no more references exist.
   void Unref() {
-    refs_.fetch_sub(1);
-    assert(refs_ >= 0);
-    if (refs_ <= 0) {
+    const int previous_refs = refs_.fetch_sub(1, std::memory_order_acq_rel);
+    assert(previous_refs > 0);
+    if (previous_refs == 1) {
       // TODO: THis assertion may changed in the future
 #ifndef NDEBUG
       if (full_table_flush){
@@ -95,7 +95,7 @@ class MemTable {
   // data structure. It is safe to call when MemTable is being modified.
   size_t ApproximateMemoryUsage();
 
-  void MarkMemoryDelegated();
+
 
   // Return an iterator that yields the contents of the memtable.
   //

@@ -1,77 +1,70 @@
-//
-// Created by ruihong on 1/20/22.
-//
-
 #ifndef TIMBERSAW_BYTE_ADDRESSABLE_RA_ITERATOR_H
 #define TIMBERSAW_BYTE_ADDRESSABLE_RA_ITERATOR_H
 
+#include <mutex>
+#include <string>
+
 #include "TimberSaw/iterator.h"
-#include "iterator_wrapper.h"
 #include "TimberSaw/options.h"
-#include "two_level_iterator.h"
-#include "db/version_set.h"
-#include "TimberSaw/table.h"
-#include "table/block.h"
-#include "table/format.h"
 #include "table/iterator_wrapper.h"
-//#include "two_level_iterator.h"
+
+struct ibv_mr;
+
 namespace TimberSaw {
 typedef Slice (*KVFunction)(void*, const ReadOptions&, const Slice&);
+class BlockHandle;
 
-class ByteAddressableRAIterator :public Iterator{
-   public:
-    ByteAddressableRAIterator(Iterator* index_iter, KVFunction block_function,
-                              void* arg, const ReadOptions& options,
-                              bool compute_side);
+// Byte-addressable tables store one complete internal key per index entry.
+// Positioning and merging use that key; only value() fetches the physical KV.
+class ByteAddressableRAIterator : public Iterator {
+ public:
+  ByteAddressableRAIterator(Iterator* index_iter, KVFunction block_function,
+                           void* arg, const ReadOptions& options,
+                           bool compute_side);
+  ~ByteAddressableRAIterator() override;
 
-    ~ByteAddressableRAIterator() override;
+  void Seek(const Slice& target) override;
+  void SeekToFirst() override;
+  void SeekToLast() override;
+  void Next() override;
+  void Prev() override;
 
-    void Seek(const Slice& target) override;
-    void SeekToFirst() override;
-    void SeekToLast() override;
-    void Next() override;
-    void Prev() override;
+  bool Valid() const override;
+  Slice key() const override;
+  Slice value() const override;
+  size_t value_size_hint() const override;
+  Status status() const override;
 
-    bool Valid() const override { return valid_; }
-    Slice key() const override {
-      assert(Valid());
-      return key_.GetKey();
-    }
-    Slice value() const override {
-      assert(Valid());
-      return value_;
-    }
-    Status status() const override {
-        return status_;
-    }
+ private:
+  // Iterator motion requires external synchronization, as in Iterator's API.
+  void RefreshPosition();
+  void ResetBatch();
+  uint64_t BatchReadSize(const BlockHandle& first, uint64_t limit) const;
+  // The following helpers run with value_mutex_ held.
+  void LoadValue() const;
+  bool DecodeCurrentHandle(BlockHandle* handle) const;
+  void SaveError(const Status& error) const;
 
-   private:
-    void SaveError(const Status& s) {
-      if (status_.ok() && !s.ok()) status_ = s;
-    }
-//    void SkipEmptyDataBlocksForward();
-//    void SkipEmptyDataBlocksBackward();
-    void GetKV();
-    bool compute_side_;
-    char* mr_addr;
-    KVFunction kv_function_;
-    void* arg_;
-    const ReadOptions options_;
-    Status status_;
-    IteratorWrapper index_iter_;
-    IterKey key_;
-    Slice value_;
-    // If data_iter_ is non-null, then "data_block_handle_" holds the
-    // "index_value" passed to block_function_ to create the data_iter_.
-    std::string data_block_handle_;
-#ifndef NDEBUG
-    BlockHandle index_handle;
-    std::string last_key;
-    int64_t num_entries=0;
-#endif
-    bool valid_;
+  const bool compute_side_;
+  const KVFunction kv_function_;
+  void* const arg_;
+  const ReadOptions options_;
+  mutable IteratorWrapper index_iter_;
+  // key() must remain stable during const value() index lookahead.
+  std::string position_key_;
+  bool sequential_value_ = false;
+  mutable uint64_t batch_offset_ = 0;
+  mutable uint64_t batch_size_ = 0;
+
+  // Preserve the Iterator contract permitting simultaneous const calls. Each
+  // iterator owns its buffer; no other merging child can overwrite this value.
+  mutable std::mutex value_mutex_;
+  mutable ibv_mr* read_mr_ = nullptr;
+  mutable Status status_;
+  mutable Slice value_;
+  mutable bool value_loaded_ = false;
+  mutable bool valid_ = false;
 };
-}
-
+}  // namespace TimberSaw
 
 #endif  // TIMBERSAW_BYTE_ADDRESSABLE_RA_ITERATOR_H

@@ -3,6 +3,7 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
 #include "TimberSaw/table.h"
+#include "util/scan_rdma_stats.h"
 
 #include "db/table_cache.h"
 
@@ -20,7 +21,6 @@
 
 #include "full_filter_block.h"
 #include "byte_addressable_RA_iterator.h"
-#include "byte_addressable_SEQ_iterrator.h"
 
 namespace TimberSaw {
 
@@ -28,6 +28,7 @@ namespace TimberSaw {
 //TODO: Make it compatible with multi-node setup.
 Status Table::Open(const Options& options, Table** table,
                    const std::shared_ptr<RemoteMemTableMetaData>& Remote_table_meta) {
+  ScanRdmaPhaseScope scan_table_open_phase(ScanRdmaPhase::TableOpen);
   *table = nullptr;
   assert(!Remote_table_meta->is_virtual);
   // Read the index block
@@ -512,17 +513,13 @@ Iterator* Table::NewIndexIterator(const ReadOptions& options) const {
 Iterator* Table::NewIterator(const ReadOptions& options) const {
   auto table_meta = rep->remote_table.lock();
   if (table_meta->table_type == byte_addressable){
-#ifdef USESEQITERATOR
-//    printf("Byte-addressable table created, table number is %lu\n", table_meta->number);
-
-    return new ByteAddressableSEQIterator(
-        rep->index_block->NewIterator(rep->options.comparator),
-        const_cast<Table*>(this), options, true, table_meta->shard_target_node_id);
-#else
+    // Follow the sorted index for every byte-addressable table.  Remote
+    // physical chunks are not guaranteed to have the same order after
+    // compaction/data reorganization, so a physical-address walk can move
+    // backwards in key order.
     return new ByteAddressableRAIterator(
         rep->index_block->NewIterator(rep->options.comparator),
         &Table::KVReader, const_cast<Table*>(this), options, true);
-#endif
   }else{
 //    printf("BLock based table created, table number is %lu\n", table_meta->number);
     return NewTwoLevelIterator(
@@ -684,20 +681,31 @@ Status Table::InternalGet(const ReadOptions& options, const Slice& k, void* arg,
     auto table_meta = rep->remote_table.lock(); 
     ParsedInternalKey parsed_key;
     Saver* saver_ = reinterpret_cast<Saver*>(arg);
+
+    if (!table_meta) {
+      delete iiter;
+      return Status::Corruption(
+          "byte-addressable table metadata expired during Get");
+    }
     
     if (ParseInternalKey(iiter->key(), &parsed_key)) {
       if (saver_->ucmp->Compare(parsed_key.user_key, saver_->user_key) == 0) {
         
-        // 🌟 绝杀拦截：如果是 Deletion，直接终止
+        // Propagate the complete internal deletion key to SaveValue.  Marking
+        // it as kNotFound would incorrectly continue searching older files.
         if (parsed_key.type == kTypeDeletion) {
-           saver_->state = kNotFound;
-           delete iiter; // 🚨 提前 return 前必须 delete，防止内存泄漏
-           return s; 
+          (*handle_result)(arg, iiter->key(), Slice());
+          delete iiter;
+          return s;
         }
 
         Slice handle = iiter->value();
         BlockHandle bhandle;
-        bhandle.DecodeFrom(&handle);
+        s = bhandle.DecodeFrom(&handle);
+        if (!s.ok()) {
+          delete iiter;
+          return s;
+        }
         Slice KV;
         
         // 🌟 Cache 拦截逻辑
@@ -735,9 +743,34 @@ Status Table::InternalGet(const ReadOptions& options, const Slice& k, void* arg,
           }
         }
                          
-        // ⚙️ 处理提取回来的 KV 结果
+        // A BACS data record is encoded as
+        //   fixed32(internal_key_size), fixed32(value_size), internal_key, value.
+        // SaveValue expects the complete internal key, not the user-key portion
+        // stored in the index.  Passing parsed_key.user_key made every value
+        // entry fail ParseInternalKey() and surface as "corrupted key".
         if (s.ok()) {
-            (*handle_result)(arg, parsed_key.user_key, KV); 
+          Slice encoded_record = KV;
+          uint32_t stored_key_size = 0;
+          uint32_t stored_value_size = 0;
+          if (!GetFixed32(&encoded_record, &stored_key_size) ||
+              !GetFixed32(&encoded_record, &stored_value_size) ||
+              stored_key_size > encoded_record.size() ||
+              stored_value_size != encoded_record.size() - stored_key_size) {
+            s = Status::Corruption(
+                "bad byte-addressable KV record length");
+          } else {
+            const Slice stored_internal_key(encoded_record.data(),
+                                            stored_key_size);
+            encoded_record.remove_prefix(stored_key_size);
+            const Slice stored_value(encoded_record.data(), stored_value_size);
+
+            if (stored_internal_key.compare(iiter->key()) != 0) {
+              s = Status::Corruption(
+                  "byte-addressable index/data key mismatch");
+            } else {
+              (*handle_result)(arg, stored_internal_key, stored_value);
+            }
+          }
         }
         
         // 🛡️ 完美的闭环：handle_result 已处理完数据，立刻释放 Handle 绝无内存泄漏。

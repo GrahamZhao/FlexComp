@@ -1,10 +1,13 @@
 #ifndef RDMA_H
 #define RDMA_H
+#include "util/alignment_allocation_registry.h"
+#include "util/space_gc_policy.h"
 
 
 #define REMOTE_DEALLOC_BUFF_SIZE (128 + 128) * sizeof(uint64_t)
 #include <algorithm>
 #include <arpa/inet.h>
+#include <array>
 #include <atomic>
 #include <byteswap.h>
 #include <cassert>
@@ -17,6 +20,7 @@
 #include <list>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <netdb.h>
 #include <shared_mutex>
 #include <sstream>
@@ -82,9 +86,9 @@ inline void* hugePageAlloc(size_t size) {
 
 	return res;
 }
-enum Chunk_type {Message=1, Version_edit=2, IndexChunk=3, IndexChunk_Small=4, FilterChunk=5, FlushBuffer=6, DataChunk=7, No_Use_Default_chunk=8};
+enum Chunk_type {Message=1, Version_edit=2, IndexChunk=3, IndexChunk_Small=4, FilterChunk=5, FlushBuffer=6, DataChunk=7, No_Use_Default_chunk=8, AlignmentIndex64K=9, AlignmentIndex1M=10, AlignmentData1M=11, AlignmentData4M=12};
 static const char * EnumStrings[] = { "NULL", "Message", "Version_edit",
-      "IndexChunk", "IndexChunk_Small", "FilterChunk", "FlushBuffer", "Default", "No_Use_Default_chunk" };
+      "IndexChunk", "IndexChunk_Small", "FilterChunk", "FlushBuffer", "Default", "No_Use_Default_chunk", "AlignmentIndex64K", "AlignmentIndex1M", "AlignmentData1M", "AlignmentData4M" };
 
 static char config_file_name[100] = "../connection.conf";
 
@@ -142,7 +146,8 @@ enum RDMA_Command_Type {
   retrieve_log_serialized_data,
   request_cpu_utilization,
   create_cpu_refresher,
-  cpu_utilization_heartbeat
+  cpu_utilization_heartbeat,
+  release_alignment_table
 };
 enum file_type { log_type, others };
 struct fs_sync_command {
@@ -192,6 +197,7 @@ struct ChunkMRInfo {
 // 🌟 流式返回的头部协议
 struct AlignedTableReturnHeader {
   uint64_t file_num;
+  uint64_t allocation_id; // MN-owned table allocation, never an address-only free
   // uint32_t rkey; // 🌟 核心：整个 SSTable 共享的全局 RKEY
   
   ChunkMRInfo index_mr;
@@ -214,7 +220,9 @@ union RDMA_Request_Content {
   size_t unpinned_version_id;
   CPU_Info cpu_info;
 };
+struct AlignmentReleaseReply { uint64_t bytes; bool ok; };
 union RDMA_Reply_Content {
+  AlignmentReleaseReply alignment_release;
   ibv_mr mr;
   registered_qp_config qp_config;
   install_versionedit ive;
@@ -319,6 +327,10 @@ class In_Use_Array {
   size_t get_chunk_size() { return chunk_size_; }
   ibv_mr* get_mr_ori() { return mr_ori_; }
   size_t get_element_size() { return element_size_; }
+  size_t used_slots() {
+    std::unique_lock<SpinMutex> lck(mtx);
+    return element_size_ - free_list.size();
+  }
 //  std::atomic<bool>* get_inuse_table() { return in_use_; }
   //  void deserialization(char*& temp, int& size){
   //
@@ -379,6 +391,19 @@ struct IBV_Deleter {
 
 
 class Memory_Node_Keeper;
+
+struct RDMAWriteMetadata {
+  uint64_t wr_id = 0;
+  std::string qp_type;
+  uint8_t target_node_id = 0;
+  uint64_t remote_addr = 0;
+  uint32_t rkey = 0;
+  size_t msg_size = 0;
+  uint64_t mr_base = 0;
+  size_t mr_length = 0;
+  bool bounds_known = false;
+};
+
 class RDMA_Manager {
 
  public:
@@ -398,7 +423,7 @@ class RDMA_Manager {
   bool Get_Remote_qp_Info_Then_Connect(uint8_t target_node_id);
 
   //Computes node sync compute sides (block function)
-  void sync_with_computes_Cside();
+  void sync_with_computes_Cside(bool final_round = false);
   ibv_mr* Get_local_read_mr();
   //Computes node sync memory sides (block function)
   void sync_with_computes_Mside();
@@ -489,6 +514,18 @@ class RDMA_Manager {
   int try_poll_completions(ibv_wc* wc_p, int num_entries,
                                        std::string& qp_type, bool send_cq,
                                        uint8_t target_node_id);
+  uint64_t TrackRdmaWrite(RDMAWriteMetadata* metadata);
+  void CompleteRdmaWrite(uint64_t wr_id);
+  bool ResolveRemoteMRBounds(uint64_t remote_addr, uint32_t rkey,
+                             uint8_t target_node_id, uint64_t* mr_base,
+                             size_t* mr_length);
+  void ValidateRdmaWrite(const RDMAWriteMetadata& metadata,
+                         const ibv_mr* local_mr);
+  [[noreturn]] void AbortRdmaFailure(const char* stage,
+                                     const std::string& qp_type,
+                                     uint8_t target_node_id,
+                                     const ibv_wc* wc,
+                                     const RDMAWriteMetadata* metadata = nullptr);
   void fs_serialization(
       char*& buff, size_t& size, std::string& db_name,
       std::unordered_map<std::string, SST_Metadata*>& file_to_sst_meta,
@@ -520,6 +557,23 @@ class RDMA_Manager {
 #endif
   std::map<uint8_t, std::map<void*, In_Use_Array*>*> Remote_Mem_Bitmap_filter_blocks;
   uint64_t total_assigned_memory_size;
+  // Observability: per-pool slot usage snapshot as a JSON object string.
+  std::string LocalPoolUsageJSON();
+  uint64_t RegisterAlignmentAllocation(uint8_t owner,
+      std::vector<AlignmentAllocationRegistry::Slot> slots);
+  bool ReleaseAlignmentAllocation(uint64_t id, uint8_t owner, uint64_t* bytes);
+  void ReleaseAlignmentAllocationRPC(uint8_t target, uint64_t id);
+  AlignmentAllocationRegistry alignment_allocations_;
+  std::mutex alignment_release_rpc_mutex_;
+  std::atomic<uint64_t> remote_reclaimed_bytes_{0};
+  std::atomic<uint64_t> alignment_release_ack_bytes_{0};
+  std::atomic<uint64_t> alignment_live_slot_bytes_{0};
+  std::atomic<uint64_t> space_gc_used_hint_{0}, space_gc_reserved_bytes_{0}, space_gc_batches_{0}, space_gc_failures_{0};
+  std::atomic<bool> space_gc_inflight_{false}, space_gc_pressure_{false};
+  uint64_t space_gc_high_bytes_=72ull<<30, space_gc_low_bytes_=60ull<<30, space_gc_budget_bytes_=128ull<<30;
+  uint64_t MemoryPressureBytes();
+  // Observability: CN-side remote slot usage on memory nodes (JSON).
+  std::string RemotePoolUsageJSON();
   //  std::shared_mutex remote_pool_mutex;
   //  std::map<void*, In_Use_Array>* Write_Local_Mem_Bitmap = nullptr;
   ////  std::shared_mutex write_pool_mutex;
@@ -587,6 +641,10 @@ class RDMA_Manager {
   std::map<uint8_t, std::string> compute_nodes{};
   std::map<uint8_t, std::string> memory_nodes{};
   std::atomic<uint64_t> connection_counter = 0;// Reuse by both compute nodes and memory nodes
+  std::atomic<bool> compute_barrier_started{false};
+  std::atomic<bool> cpu_heartbeat_started{false};
+  std::atomic<bool> cpu_heartbeat_stop{false};
+  std::mutex cpu_heartbeat_lifecycle_mutex;
   std::atomic<uint64_t> compute_sync_cside_round = 0;
   std::atomic<uint64_t> compute_sync_mside_round = 0;
   std::map<std::string, std::pair<ibv_cq*, ibv_cq*>> cq_map_Mside; /* CQ Map */
@@ -703,6 +761,18 @@ long int accumulated_time = 0;
 //    }
     return rc;}
 
+  template <typename T>
+  int post_send_and_poll(ibv_mr* mr, uint8_t target_node_id,
+                         const std::string& qp_type, ibv_wc* wc,
+                         int num_entries = 1) {
+    std::lock_guard<std::mutex> lock(main_qp_send_mutex_[target_node_id]);
+    int rc = post_send<T>(mr, target_node_id, qp_type);
+    if (rc != 0) {
+      AbortRdmaFailure("ibv_post_send", qp_type, target_node_id, nullptr);
+    }
+    return poll_completion(wc, num_entries, qp_type, true, target_node_id);
+  }
+
   // three variables below are from rdma file system.
   //  std::string* db_name_;
   //  std::unordered_map<std::string, SST_Metadata*>* file_to_sst_meta_;
@@ -711,6 +781,10 @@ long int accumulated_time = 0;
 
  private:
   config_t rdma_config;
+  std::array<std::mutex, 256> main_qp_send_mutex_;
+  std::atomic<uint64_t> next_rdma_wr_id_{1};
+  std::mutex rdma_write_metadata_mutex_;
+  std::unordered_map<uint64_t, RDMAWriteMetadata> rdma_write_metadata_;
   int client_sock_connect(const char* servername, int port);
 
   int sock_sync_data(int sock, int xfer_size, char* local_data,

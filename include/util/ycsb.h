@@ -42,7 +42,7 @@ namespace sds {
         class WorkloadBuilder {
         public:
             WorkloadBuilder(size_t initial_elements, size_t insert_elements, int *percentage, const std::string &key_dist, double zipfian_const)
-                    : insert_key(0), scan_len(1, 50) {
+                    : insert_key(0), scan_len(1, 100) {
                 for (int i = 0; i <= READMODIFYWRITE; ++i) {
                     op_type.addValue((OpType) i, percentage[i]);
                 }

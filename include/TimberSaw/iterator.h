@@ -69,6 +69,12 @@ class TimberSaw_EXPORT Iterator {
   // REQUIRES: Valid()
   virtual Slice value() const = 0;
 
+  // Return the current value's byte length for read sampling. Lazy iterators
+  // override this using already available metadata, without fetching values.
+  // Materialized/in-memory iterators retain the compatible default.
+  // REQUIRES: Valid()
+  virtual size_t value_size_hint() const { return value().size(); }
+
   // If an error has occurred, return it.  Else return an ok status.
   virtual Status status() const = 0;
 

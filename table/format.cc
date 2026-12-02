@@ -290,7 +290,8 @@ Status ReadDataBlock(std::map<uint64_t, ibv_mr*>* remote_data_blocks,
 }
 Status ReadKVPair(std::map<uint64_t, ibv_mr*>* remote_data_blocks,
                   const ReadOptions& options, const BlockHandle& handle,
-                  Slice* result, uint8_t target_node_id) {
+                  Slice* result, uint8_t target_node_id,
+                  ibv_mr* caller_owned_local_mr) {
   // 🕒 阶段 0：记录总起点
   auto t_start = std::chrono::high_resolution_clock::now();
 
@@ -315,7 +316,16 @@ Status ReadKVPair(std::map<uint64_t, ibv_mr*>* remote_data_blocks,
   // ---------------------------------------------------------
   // 📦 阶段 2：获取本地 MR (本地内存池分配/竞争点)
   // ---------------------------------------------------------
-  contents = rdma_mg->Get_local_read_mr();
+  if (caller_owned_local_mr != nullptr) {
+    contents = caller_owned_local_mr;
+    if (contents->addr == nullptr || contents->lkey == 0 ||
+        contents->length < n) {
+      return Status::InvalidArgument(
+          "caller-owned RDMA read buffer is invalid or too small");
+    }
+  } else {
+    contents = rdma_mg->Get_local_read_mr();
+  }
   
   // 🕒 记录阶段 2 结束时间
   auto t_local_mr = std::chrono::high_resolution_clock::now();
@@ -323,8 +333,10 @@ Status ReadKVPair(std::map<uint64_t, ibv_mr*>* remote_data_blocks,
   // ---------------------------------------------------------
   // 🌐 阶段 3：执行真正的 RDMA 网络读取 (网络排队/轮询死锁点)
   // ---------------------------------------------------------
-  rdma_mg->RDMA_Read(&remote_mr, contents, n, "read_local", IBV_SEND_SIGNALED,
-                     1, target_node_id);
+  if (rdma_mg->RDMA_Read(&remote_mr, contents, n, "read_local", IBV_SEND_SIGNALED,
+                         1, target_node_id) != 0) {
+    return Status::IOError("RDMA byte-addressable KV read failed");
+  }
                      
   // 🕒 记录阶段 3 结束时间
   auto t_rdma = std::chrono::high_resolution_clock::now();

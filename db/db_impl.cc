@@ -1,8 +1,10 @@
+#include "util/flexcomp_stats.h"
 // Copyright (c) 2011 The LevelDB Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
 #include "db/db_impl.h"
+#include "util/scan_rdma_stats.h"
 #include "db/db_impl_sharding.h"
 #include "db/builder.h"
 #include "db/db_iter.h"
@@ -921,9 +923,7 @@ Status DBImpl::WriteLevel0Table(FlushJob* job, VersionEdit* edit) {
 //      level = base->PickLevelForMemTableOutput(min_user_key, max_user_key);
 //    }
     meta->level = 0;
-    for (auto& mem : job->mem_vec) {
-        mem->MarkMemoryDelegated();
-    }
+    // memtable and Version share the same metadata owner; no ownership transfer.
     //No need to add file here, we will add to the version edit in Try install flush
     // result
 //    edit->AddFile(0, meta);
@@ -1286,18 +1286,164 @@ void DBImpl::RecordBackgroundError(const Status& s) {
   }
 }
 
+void DBImpl::MaybeScheduleSpaceGc() {
+  auto mg=env_->rdma_mg;
+  if(mg->space_gc_inflight_.load()) { versions_->space_gc_priority_.store(false); return; }
+  if(env_->NowMicros()<next_space_gc_plan_us_.load())return;
+  bool expected=false;
+  if(!space_gc_planner_queued_.compare_exchange_strong(expected,true))return;
+  versions_->space_gc_priority_.store(mg->space_gc_pressure_.load());
+  env_->Schedule(&DBImpl::BGSpaceGcPlan,this);
+}
+
+void DBImpl::BGSpaceGcPlan(void* arg) { static_cast<DBImpl*>(arg)->PlanSpaceGc(); }
+
+void DBImpl::PlanSpaceGc() {
+  auto mg=env_->rdma_mg;
+  next_space_gc_plan_us_.store(env_->NowMicros()+100000);
+  if(shutting_down_.load() || mg->space_gc_inflight_.load()) {
+    versions_->space_gc_priority_.store(false); space_gc_planner_queued_.store(false); return;
+  }
+  const uint64_t used=mg->MemoryPressureBytes();
+  if(used>=mg->space_gc_high_bytes_)mg->space_gc_pressure_.store(true);
+  else if(used<=mg->space_gc_low_bytes_)mg->space_gc_pressure_.store(false);
+  const bool pressure=mg->space_gc_pressure_.load();
+  std::unique_lock<std::mutex> lock(superversion_memlist_mtx);
+  Version* current=versions_->current();
+  std::vector<SpaceGcFile> files;
+  std::vector<PayloadGarbageFile> payload_files;
+  std::vector<std::shared_ptr<RemoteMemTableMetaData>> metas;
+  std::vector<int> levels;
+  std::unordered_map<uint64_t,uint64_t> owner_bytes;
+  std::vector<size_t> by_level[config::kNumLevels];
+  bool busy=false;
+  for(int level=0;level<config::kNumLevels;++level) {
+    const bool level_busy=versions_->level_is_locked_[level].load() || !current->in_progress[level].empty();
+    busy=busy||level_busy;
+    for(const auto& meta:current->FilesForSpaceGc(level)) {
+      SpaceGcFile file{meta->number,meta->file_size,{}};
+      payload_files.push_back(meta->GarbageAccountingFile());
+      if(meta->is_virtual) {
+        for(const auto& owner:meta->parent_metas) {
+          file.owners.push_back(owner->number);owner_bytes[owner->number]=owner->AllocatedSlotBytes();
+        }
+      } else {file.owners.push_back(meta->number);owner_bytes[meta->number]=meta->AllocatedSlotBytes();}
+      const size_t i=files.size();files.push_back(std::move(file));metas.push_back(meta);levels.push_back(level);
+      if(level>0 && !level_busy && meta->is_virtual && !meta->UnderCompaction)by_level[level].push_back(i);
+    }
+  }
+  const PayloadGarbageAccounting payload_accounting(payload_files);
+  std::vector<size_t> best;
+  SpaceGcEstimate best_est;
+  auto consider=[&](const std::vector<size_t>& candidate) {
+    if(candidate.empty())return;
+    auto e=EstimateSpaceGc(files,candidate,owner_bytes);
+    std::unordered_set<uint64_t> selected_owners;
+    for(auto i:candidate)for(auto id:files[i].owners)selected_owners.insert(id);
+    const auto garbage=payload_accounting.ForOwners(selected_owners);
+    if(!garbage.valid)return;
+    e.garbage_ratio=garbage.ratio();
+    if(SpaceGcEligible(e,pressure,options_.garbage_ratio_threshold,used,mg->space_gc_budget_bytes_) &&
+       (best.empty() || e.score>best_est.score)) {best=candidate;best_est=e;}
+  };
+  // Runs are cheap to clean when they own their inputs exclusively. A whole
+  // level (including L3+) or the available cross-level union can release
+  // shared physical inputs which no individual virtual output can release.
+  std::vector<size_t> all_virtual;
+  for(int level=1;level<config::kNumLevels;++level) {
+    consider(by_level[level]);
+    std::map<uint64_t,std::vector<size_t>> runs;
+    for(auto i:by_level[level])runs[metas[i]->sub_level_id].push_back(i);
+    for(const auto& run:runs)consider(run.second);
+    all_virtual.insert(all_virtual.end(),by_level[level].begin(),by_level[level].end());
+  }
+  consider(all_virtual);
+  if(best.empty()) {
+    versions_->space_gc_priority_.store(pressure && busy);
+    lock.unlock();space_gc_planner_queued_.store(false);
+    if(pressure && busy) {
+      // Let an already-running merge finish, but don't let fresh merge jobs
+      // repeatedly take the GC candidate first. No foreground rate limiter.
+      env_->SleepForMicroseconds(1000);next_space_gc_plan_us_.store(0);MaybeScheduleSpaceGc();
+    }
+    return;
+  }
+  bool expected=false;
+  if(!mg->space_gc_inflight_.compare_exchange_strong(expected,true)) {
+    versions_->space_gc_priority_.store(false);space_gc_planner_queued_.store(false);return;
+  }
+  auto* task=new SpaceGcTask;
+  task->db=this;task->estimate=best_est;task->used_before=used;
+  std::unordered_set<int> selected_levels;
+  for(auto i:best) {
+    metas[i]->UnderCompaction=true;task->files.push_back(metas[i]);selected_levels.insert(levels[i]);
+  }
+  for(auto level:selected_levels) {versions_->level_is_locked_[level].store(true);task->levels.push_back(level);}
+  mg->space_gc_reserved_bytes_.store(best_est.output_bytes);
+  mg->space_gc_batches_.fetch_add(1);
+  versions_->space_gc_priority_.store(false);
+  std::fprintf(stderr,"[SpaceGC] event=scheduled pressure=%u used_bytes=%llu tables=%zu levels=%zu copy_bytes=%llu output_reserve_bytes=%llu reclaimable_bytes=%llu net_bytes=%llu garbage_ratio=%.6f\n",
+      pressure,(unsigned long long)used,task->files.size(),task->levels.size(),
+      (unsigned long long)best_est.copy_bytes,(unsigned long long)best_est.output_bytes,
+      (unsigned long long)best_est.reclaimable_bytes,(unsigned long long)best_est.net_bytes,best_est.garbage_ratio);
+  lock.unlock();space_gc_planner_queued_.store(false);
+  FlexCompStats::Get().Trigger(RDMA_Manager::node_id,task->levels.front(),task->files.size(),true);
+  env_->Schedule(&DBImpl::BGSpaceGcRun,task);
+}
+
+void DBImpl::BGSpaceGcRun(void* arg) {
+  std::unique_ptr<SpaceGcTask> task(static_cast<SpaceGcTask*>(arg));
+  DBImpl* db=task->db;auto mg=db->env_->rdma_mg;
+  const uint64_t begin=db->env_->NowMicros();
+  Status status;
+  for(const auto& meta:task->files) {
+    Cache::Handle* handle=nullptr;
+    Table* table=db->table_cache_->GetTableAndHandle(meta,&handle);
+    if(!table) {status=Status::Corruption("Space GC input table unavailable");break;}
+    status=db->DataAlignment(table,meta->shard_target_node_id);
+    db->table_cache_->ReleaseHandle(handle);
+    if(!status.ok())break;
+  }
+  {
+    std::lock_guard<std::mutex> lock(db->superversion_memlist_mtx);
+    for(const auto& meta:task->files)meta->UnderCompaction=false;
+    for(auto level:task->levels)db->versions_->level_is_locked_[level].store(false);
+  }
+  // Drop the batch's own pins before accounting or selecting the next batch.
+  task->files.clear();
+  mg->space_gc_reserved_bytes_.store(0);mg->space_gc_inflight_.store(false);
+  if(!status.ok()) {mg->space_gc_failures_.fetch_add(1);db->RecordBackgroundError(status);}
+  const uint64_t after=mg->MemoryPressureBytes();
+  std::fprintf(stderr,"[SpaceGC] event=finished ok=%u elapsed_us=%llu used_before=%llu used_after=%llu\n",
+      status.ok(),(unsigned long long)(db->env_->NowMicros()-begin),
+      (unsigned long long)task->used_before,(unsigned long long)after);
+  db->write_stall_cv.notify_all();db->next_space_gc_plan_us_.store(0);db->MaybeScheduleFlushOrCompaction();
+}
+
 void DBImpl::MaybeScheduleFlushOrCompaction() {
+  // Diagnostic logging only: retain the original gate order and predicates.
+  const auto alignment_skip = [this](int level, const char* reason, double score) {
+    if (FlexCompStats::LoggingEnabled()) {
+    std::fprintf(stderr, "[FlexCompAlignmentCheck] node_id=%u db=%p event=level_skip level=%d reason=%s compaction_score=%.9f total_jumps=not_evaluated jump_threshold=%llu tiering_max_level=%d\n",
+        static_cast<unsigned>(RDMA_Manager::node_id), static_cast<void*>(this),
+        level, reason, score,
+        static_cast<unsigned long long>(options_.jump_count_threshold), options_.tiering_max_level);
+    }
+  };
   // undefine_mutex.AssertHeld();
   // In my implementation the Maybeschedule Compaction will only be triggered once
   // by the thread which CAS the memtable successfully.
   if (shutting_down_.load(std::memory_order_acquire)) {
     // DB is being deleted; no more background compactions
+    alignment_skip(-1, "shutting_down", -1.0);
     return;
   } else if (!bg_error_.ok()) {
     // Already got an error; no more changes
+    alignment_skip(-1, "background_error", -1.0);
     return;
   }
   
+  MaybeScheduleSpaceGc();
   DEBUG("May be schedule a background task! \n");
   
   // ---------------------------------------------------------
@@ -1310,6 +1456,7 @@ void DBImpl::MaybeScheduleFlushOrCompaction() {
     
     if (env_->Queue_Length_Quiry(type) > 256) {
       //If there has already be enough compaction scheduled, then drop this one
+      alignment_skip(-1, "flush_queue_limit", -1.0);
       return;
     }
     env_->Schedule(BGWork_Flush, static_cast<void*>(thread_pool_args), type);
@@ -1331,59 +1478,8 @@ void DBImpl::MaybeScheduleFlushOrCompaction() {
   }
 
   // ---------------------------------------------------------
-  // 3. 🌟 调度 DataAlignment (第三优先级：空闲时的深度规整)
-  // ---------------------------------------------------------
-  bool alignment_scheduled = false;
-  {
-    // 🌟 核心修复 3：大管家自己局部上锁！保护 current 的遍历绝对安全！
-    // std::lock_guard<std::mutex> lck(superversion_memlist_mtx);
-    Version* current = versions_->current();
-
-    // 遍历所有启用了 Tiering 的层级
-    for (int level = 1; level <= options_.tiering_max_level; level++) {
-      // 🛑 护盾 1：如果这一层已经被物理锁定，跳过！
-      if (versions_->level_is_locked_[level].load(std::memory_order_acquire)) {
-          continue; 
-      }
-
-      // 🌟 护盾 2 (真正的优先级压制)：提取这层当前的 IndexMerge 得分
-      double level_compaction_score = 0.0;
-      for (int i = 0; i < config::kNumLevels - 1; i++) {
-          if (current->compaction_level_[i] == level) {
-              level_compaction_score = current->compaction_score_[i];
-              break;
-          }
-      }
-
-      // 🛑 如果这层已经亟待 IndexMerge（分数 >= 1.0），DataAlignment 必须主动避让！
-      // 保证 IndexMerge 能在后台顺畅拿到这层的控制权
-      if (level_compaction_score >= 1.0) {
-          continue; 
-      }
-
-      // 遍历这一层的所有 Run 家族
-      for (const auto& grp : current->tiering_runs_[level]) {
-          // ShouldTriggerGroupDataAlignment 内部自带 superversion_memlist_mtx 锁，线程安全！
-          if (ShouldTriggerGroupDataAlignment(level, grp.files)) { 
-              
-              // 🔒 宣告主权：将这层彻底锁死
-              versions_->level_is_locked_[level].store(true, std::memory_order_release); 
-              
-              // 打包参数，派发专门的后台对齐任务
-              AlignmentGroupTaskArgs* group_task = new AlignmentGroupTaskArgs{this, grp.files, level};
-              env_->Schedule(&DBImpl::BGBatchAlignmentWrapper, group_task);
-              
-              DEBUG("Schedule a DataAlignment for Level\n");
-              alignment_scheduled = true;
-              break; // 每次只触发一个 Run 的对齐，严格保护 RDMA 内存池！
-          }
-      }
-      
-      if (alignment_scheduled) {
-          break; 
-      }
-    }
-  }
+  // Space GC is selected by the serialized background planner. It considers
+  // every level and reserves copy space before claiming input tables.
 }
 
 void DBImpl::BGWork_Flush(void* thread_arg) {
@@ -1639,10 +1735,9 @@ long double DBImpl::RequestRemoteUtilization(){
   *receive_pointer = {};
 
   // send rdma message
-  rdma_mg->post_send<RDMA_Request>(&send_mr, shard_target_node_id, std::string("main"));
   ibv_wc wc[2] = {};
-  if (rdma_mg->poll_completion(wc, 1, std::string("main"), true,
-                               shard_target_node_id)){
+  if (rdma_mg->post_send_and_poll<RDMA_Request>(
+          &send_mr, shard_target_node_id, std::string("main"), wc, 1)) {
     fprintf(stderr, "failed to poll send for remote memory register\n");
     return -2.0;
   }
@@ -2261,11 +2356,14 @@ Status DBImpl::FinishIndexMergeFile(SubcompactionState* compact,
   compact->current_output()->file_size = current_bytes;
 
   // 提取数据并闭合 Block
+  compact->current_output()->index_entries = compact->builder->NumEntries();
+  compact->current_output()->referenced_source_files = compact->builder->ReferencedSourceFiles();
+  compact->current_output()->referenced_source_bytes = compact->builder->ReferencedSourceBytes();
   compact->current_output()->index_block = compact->builder->IndexBlock();
   compact->current_output()->filter = compact->builder->FilterBlock();
   
   compact->total_bytes += current_bytes;
-  compact->builder->AbandonBlocks();
+  // IndexBlock/FilterBlock return deep copies; destroy the original builders normally.
   // printf("🔍[SubIndexMerge] Table %lu: size = %lu\n", 
         // output_number, compact->current_output()->index_block->size());
   // 直接销毁 Builder，干净利落
@@ -2310,11 +2408,14 @@ Status DBImpl::FinishIndexMergeFile(CompactionState* compact, Iterator* input) {
   compact->current_output()->file_size = current_bytes;
   
   // 这两行不仅提取了数据，还会触发上面写好的内部结算，完美闭环！
+  compact->current_output()->index_entries = compact->builder->NumEntries();
+  compact->current_output()->referenced_source_files = compact->builder->ReferencedSourceFiles();
+  compact->current_output()->referenced_source_bytes = compact->builder->ReferencedSourceBytes();
   compact->current_output()->index_block = compact->builder->IndexBlock();
   compact->current_output()->filter = compact->builder->FilterBlock();
 
   compact->total_bytes += current_bytes;
-  compact->builder->AbandonBlocks();
+  // IndexBlock/FilterBlock return deep copies; destroy the original builders normally.
   printf("🔍[IndexMerge] Table %lu: size = %lu\n", 
         output_number, compact->current_output()->index_block->size());
   delete compact->builder; // 直接销毁，干净利落
@@ -2477,36 +2578,22 @@ Status DBImpl::InstallCompactionResults(CompactionState* compact,
       meta->smallest = out.smallest;
       meta->largest = out.largest;
       meta->jump_count = out.jump_count;
+      meta->virtual_index_entries = out.index_entries;
+      if (FlexCompStats::LoggingEnabled()) {
+      std::fprintf(stderr, "[FlexCompAlignmentOutput] node_id=%u db=%p event=merge_output source_level=%d target_level=%d table=%llu jump_count=%llu logical_bytes=%llu\n",
+          static_cast<unsigned>(RDMA_Manager::node_id), static_cast<void*>(this), level, level + 1,
+          static_cast<unsigned long long>(meta->number),
+          static_cast<unsigned long long>(meta->jump_count),
+          static_cast<unsigned long long>(meta->file_size));
+      }
       assert(*meta->largest.user_key().data() == 0);
       meta->physical_size = 0;
-      // zqy
-      for (int which = 0; which < 2; which++) {
-        for (int i = 0; i < compact->compaction->num_input_files(which); i++) {
-          auto input_file = compact->compaction->input(which, i);
-
-          // 合并 Data Blocks
-          meta->remote_data_mrs.insert(
-              input_file->remote_data_mrs.begin(),
-              input_file->remote_data_mrs.end());
-        
-          // 合并 Index Blocks
-          meta->remote_dataindex_mrs.insert(
-              input_file->remote_dataindex_mrs.begin(),
-              input_file->remote_dataindex_mrs.end());
-
-          // 合并 Filter Blocks
-          meta->remote_filter_mrs.insert(
-              input_file->remote_filter_mrs.begin(),
-              input_file->remote_filter_mrs.end());
-
-          meta->physical_size += input_file->physical_size;
-
-          // 🌟 2. 线程安全的“遗产移交”声明！(替代之前的 clear)
-            // 盖上这个章，老文件在析构时就会放弃对这些物理内存的释放权
-          // input_file->memory_delegated.store(true, std::memory_order_release);
-          meta->parent_metas.push_back(input_file);
-        }
-      }
+      std::vector<std::shared_ptr<RemoteMemTableMetaData>> input_files;
+      for (int which = 0; which < 2; ++which)
+        for (int i = 0; i < compact->compaction->num_input_files(which); ++i)
+          input_files.push_back(compact->compaction->input(which, i));
+      meta->RetainReferencedParents(input_files, out.referenced_source_files);
+      meta->referenced_source_bytes = out.referenced_source_bytes;
       meta->is_virtual = true;
       // meta->remote_data_mrs = out.remote_data_mrs;
       // meta->remote_dataindex_mrs = out.remote_dataindex_mrs;
@@ -2543,31 +2630,21 @@ Status DBImpl::InstallCompactionResults(CompactionState* compact,
         meta->smallest = out.smallest;
         meta->largest = out.largest;
         meta->jump_count = out.jump_count;
+        meta->virtual_index_entries = out.index_entries;
+      if (FlexCompStats::LoggingEnabled()) {
+      std::fprintf(stderr, "[FlexCompAlignmentOutput] node_id=%u db=%p event=merge_output source_level=%d target_level=%d table=%llu jump_count=%llu logical_bytes=%llu\n",
+          static_cast<unsigned>(RDMA_Manager::node_id), static_cast<void*>(this), level, level + 1,
+          static_cast<unsigned long long>(meta->number),
+          static_cast<unsigned long long>(meta->jump_count),
+          static_cast<unsigned long long>(meta->file_size));
+      }
 
-        // zqy
-        for (int which = 0; which < 2; which++) {
-          for (int i = 0; i < compact->compaction->num_input_files(which); i++) {
-            auto input_file = compact->compaction->input(which, i);
-            // 合并 Data Blocks
-            meta->remote_data_mrs.insert(
-              input_file->remote_data_mrs.begin(),
-              input_file->remote_data_mrs.end());
-          
-            // 合并 Index Blocks
-            meta->remote_dataindex_mrs.insert(
-              input_file->remote_dataindex_mrs.begin(),
-              input_file->remote_dataindex_mrs.end());
-
-            // 合并 Filter Blocks
-            meta->remote_filter_mrs.insert(
-              input_file->remote_filter_mrs.begin(),
-              input_file->remote_filter_mrs.end());
-
-            meta->physical_size += input_file->physical_size;
-            // input_file->memory_delegated.store(true, std::memory_order_release);
-            meta->parent_metas.push_back(input_file);
-          }
-        }
+        std::vector<std::shared_ptr<RemoteMemTableMetaData>> input_files;
+        for (int which = 0; which < 2; ++which)
+          for (int i = 0; i < compact->compaction->num_input_files(which); ++i)
+            input_files.push_back(compact->compaction->input(which, i));
+        meta->RetainReferencedParents(input_files, out.referenced_source_files);
+      meta->referenced_source_bytes = out.referenced_source_bytes;
         meta->is_virtual = true;
         // meta->remote_data_mrs = out.remote_data_mrs;
         // meta->remote_dataindex_mrs = out.remote_dataindex_mrs;
@@ -2860,6 +2937,9 @@ Status DBImpl::DataAlignment(Table* virtual_table, uint8_t shard_target_node_id)
     return Status::OK();
   }
 
+  FlexCompStatsOperation alignment_stats(FlexCompStats::Operation::Consolidation,
+      RDMA_Manager::node_id, remote_tbl_sp->number, target_level);
+
   uint64_t current_sstable_size = 0;
   uint64_t last_end_addr = 0;
   std::vector<CopyRegion> current_regions;
@@ -2925,7 +3005,7 @@ Status DBImpl::DataAlignment(Table* virtual_table, uint8_t shard_target_node_id)
       
       Block* index_block = current_builder->IndexBlock();
       FullFilterBlockReader* filter_block = current_builder->FilterBlock();
-      current_builder->AbandonBlocks();
+      // The result blocks own copies; current_builder still owns its originals.
       // printf("🔍[DataAlignment] Table %lu: size = %lu\n", 
         // current_file_num, index_block->size());
       // 这里的 size 都是绝对纯洁的（不包含 5 字节 Trailer）
@@ -2951,6 +3031,10 @@ Status DBImpl::DataAlignment(Table* virtual_table, uint8_t shard_target_node_id)
       header.index_block_size = net_index_size;   // 包含 Trailer
       header.filter_block_size = net_filter_size; // 包含 Trailer
       header.new_file_num = current_file_num;
+      const uint64_t stats_kv_entries = current_builder->NumEntries();
+      FlexCompStats::Get().SglPrepared(RDMA_Manager::node_id, shard_target_node_id,
+          alignment_stats.id(), remote_tbl_sp->number, current_file_num,
+          stats_kv_entries, current_regions.size(), current_sstable_size);
 
       // 计算总 Payload 大小
       size_t payload_size = sizeof(SplitTaskHeader) + 
@@ -3012,10 +3096,9 @@ Status DBImpl::DataAlignment(Table* virtual_table, uint8_t shard_target_node_id)
           if (imm_num == 0) imm_num = imm_gen->fetch_add(1); 
           send_pointer->imm_num = imm_num;
 
-          rdma_mg->post_send<RDMA_Request>(&send_mr, shard_target_node_id, std::string());
-          
           ibv_wc wc[1] = {};
-          if (rdma_mg->poll_completion(wc, 1, std::string(), true, shard_target_node_id)){
+          if (rdma_mg->post_send_and_poll<RDMA_Request>(
+                  &send_mr, shard_target_node_id, std::string(), wc, 1)) {
               rdma_mg->Deallocate_Local_RDMA_Slot(send_mr.addr, Message);
               rdma_mg->Deallocate_Local_RDMA_Slot(mr_c.addr, FlushBuffer);
               rdma_mg->Deallocate_Local_RDMA_Slot(receive_mr.addr, Message);
@@ -3052,6 +3135,8 @@ Status DBImpl::DataAlignment(Table* virtual_table, uint8_t shard_target_node_id)
           
           // 强行把这本户口簿的户主改成 MN 的 ID！
           new_meta->creator_node_id = shard_target_node_id;
+          if (ret_header->allocation_id == 0) std::abort();
+          new_meta->mn_allocation_id = ret_header->allocation_id;
           new_meta->number = current_file_num;
           new_meta->is_virtual = false; 
           new_meta->smallest = current_smallest;
@@ -3085,6 +3170,7 @@ Status DBImpl::DataAlignment(Table* virtual_table, uint8_t shard_target_node_id)
           }
           
           new_meta->file_size = total_file_size; // 总物理大小
+          new_meta->physical_size = total_file_size;
 
           // 🌟 2. 解析 Index 块
           if (ret_header->index_mr.size > 0) {
@@ -3110,6 +3196,7 @@ Status DBImpl::DataAlignment(Table* virtual_table, uint8_t shard_target_node_id)
               new_meta->remote_filter_mrs.insert({filter_chunk_key, remote_filter_mr});
           }
 
+          rdma_mg->alignment_live_slot_bytes_.fetch_add(new_meta->AllocatedSlotBytes());
           edit.AddFile(target_level, new_meta);
           // ---------------------------------------------------------
           // 🚀 修复 2：终极零拷贝缓存预热 (Zero-Copy Cache Insertion)
@@ -3141,6 +3228,9 @@ Status DBImpl::DataAlignment(Table* virtual_table, uint8_t shard_target_node_id)
       // 🚨 修复 3：极其重要，绝对不能 delete index_block 和 filter_block
       // 因为它们的所有权已经移交给了 table_rep，析构会由 Table 自动接管！
       // ---------------------------------------------------------
+      FlexCompStats::Get().SglAcknowledged(RDMA_Manager::node_id,
+          alignment_stats.id(), current_file_num, stats_kv_entries,
+          current_regions.size(), current_sstable_size);
       delete current_builder;
       current_regions.clear();
       current_sstable_size = 0;
@@ -3170,6 +3260,7 @@ Status DBImpl::DataAlignment(Table* virtual_table, uint8_t shard_target_node_id)
       }
 
   }
+  alignment_stats.SetResult(s.ok());
   return s;
 }
 
@@ -3228,10 +3319,9 @@ void DBImpl::NearDataCompaction(Compaction* c) {
   asm volatile ("lfence\n" : : );
   asm volatile ("mfence\n" : : );
 #endif
-  rdma_mg->post_send<RDMA_Request>(&send_mr, shard_target_node_id, std::string("main"));
   ibv_wc wc[2] = {};
-  if (rdma_mg->poll_completion(wc, 1, std::string("main"), true,
-                               shard_target_node_id)){
+  if (rdma_mg->post_send_and_poll<RDMA_Request>(
+          &send_mr, shard_target_node_id, std::string("main"), wc, 1)) {
     fprintf(stderr, "failed to poll send for remote memory register\n");
     return;
   }
@@ -3437,10 +3527,9 @@ void DBImpl::sync_option_to_remote(uint8_t target_node_id) {
   asm volatile ("lfence\n" : : );
   asm volatile ("mfence\n" : : );
 //  sleep(1);
-  rdma_mg->post_send<RDMA_Request>(&send_mr, target_node_id, std::string("main"));
-
   ibv_wc wc[2] = {};
-  if (rdma_mg->poll_completion(wc, 1, std::string("main"), true, target_node_id)){
+  if (rdma_mg->post_send_and_poll<RDMA_Request>(
+          &send_mr, target_node_id, std::string("main"), wc, 1)) {
     fprintf(stderr, "failed to poll send for remote memory register\n");
     return;
   }
@@ -3755,7 +3844,6 @@ void DBImpl::Edit_sync_to_remote(VersionEdit* edit, uint8_t target_node_id) {
   asm volatile ("sfence\n" : : );
   asm volatile ("lfence\n" : : );
   asm volatile ("mfence\n" : : );
-  rdma_mg->post_send<RDMA_Request>(&send_mr, 0, std::string("main"));
 //  end = std::chrono::high_resolution_clock::now();
 //  duration = std::chrono::duration_cast<std::chrono::microseconds>(end - start);
 //  printf("Sync version edit time elapse: %ld us part 3 memcopy and WR post\n", duration.count());
@@ -3771,7 +3859,8 @@ void DBImpl::Edit_sync_to_remote(VersionEdit* edit, uint8_t target_node_id) {
 //  version_mtx->unlock();
 
   ibv_wc wc[2] = {};
-  if (rdma_mg->poll_completion(wc, 1, std::string("main"), true, target_node_id)){
+  if (rdma_mg->post_send_and_poll<RDMA_Request>(
+          &send_mr, target_node_id, std::string("main"), wc, 1)) {
     fprintf(stderr, "failed to poll send for edit version edit sync\n");
     return;
   }
@@ -4006,6 +4095,9 @@ void DBImpl::ResetThreadLocalSuperVersions() {
 //}
 
 Status DBImpl::DoIndexMergeWithSubcompaction(CompactionState* compact) {
+  FlexCompStatsOperation metadata_stats(FlexCompStats::Operation::MetadataMerge,
+      RDMA_Manager::node_id, 0, compact->compaction->level());
+
   Compaction* c = compact->compaction;
 
   // 1. 选取第一个 sub_level（而不是第一个文件）作为切分基准
@@ -4215,6 +4307,7 @@ Status DBImpl::DoIndexMergeWithSubcompaction(CompactionState* compact) {
 
   if (!status.ok()) RecordBackgroundError(status);
   write_stall_cv.notify_all();
+  metadata_stats.SetResult(status.ok());
   return status;
 }
 
@@ -4453,9 +4546,6 @@ void DBImpl::ProcessIndexCompaction(SubcompactionState* sub_compact){
   SequenceNumber last_sequence_for_key = kMaxSequenceNumber;
   Slice key;
   assert(input->Valid());
-#ifndef NDEBUG
-  printf("first key is %s", input->key().ToString().c_str());
-#endif
 
   // 🌟 物理跳转(Scan 退化)统计指标
   uint64_t current_jump_count = 0;
@@ -4591,9 +4681,6 @@ void DBImpl::ProcessKeyValueCompaction(SubcompactionState* sub_compact){
   SequenceNumber last_sequence_for_key = kMaxSequenceNumber;
   Slice key;
   assert(input->Valid());
-#ifndef NDEBUG
-  printf("first key is %s", input->key().ToString().c_str());
-#endif
   while (input->Valid() && !shutting_down_.load(std::memory_order_acquire)) {
     key = input->key();
 
@@ -4725,6 +4812,9 @@ void DBImpl::ProcessKeyValueCompaction(SubcompactionState* sub_compact){
 }
 
 Status DBImpl::DoIndexMerge(CompactionState* compact) {
+  FlexCompStatsOperation metadata_stats(FlexCompStats::Operation::MetadataMerge,
+      RDMA_Manager::node_id, 0, compact->compaction->level());
+
   // std::cout << "do index merge begin!" << std::endl;
   const uint64_t start_micros = env_->NowMicros();
   int64_t imm_micros = 0;  // Micros spent doing imm_ compactions
@@ -4757,9 +4847,6 @@ Status DBImpl::DoIndexMerge(CompactionState* compact) {
   SequenceNumber last_sequence_for_key = kMaxSequenceNumber;
   std::string key;
   assert(input->Valid());
-#ifndef NDEBUG
-  printf("first key is %s", input->key().ToString().c_str());
-#endif
   
   // 🌟 物理跳转(Scan 退化)统计指标
   uint64_t current_jump_count = 0;
@@ -4897,10 +4984,7 @@ Status DBImpl::DoIndexMerge(CompactionState* compact) {
         meta->sub_level_id = current_run_id; 
         
         // 独立判决，直接抛给轻量级的原生单表调度器
-        if (ShouldTriggerDataAlignment(meta)) {
-          AlignmentTaskArgs* task = new AlignmentTaskArgs{this, meta};
-          env_->Schedule(&DBImpl::BGAlignmentWrapper, task);
-        }
+        // The space planner handles both single-table and grouped outputs.
       }
     }
   }
@@ -4912,6 +4996,7 @@ Status DBImpl::DoIndexMerge(CompactionState* compact) {
   
   // std::cout << "do index merge end!" << std::endl;
   
+  metadata_stats.SetResult(status.ok());
   return status;
 }
 
@@ -4949,21 +5034,26 @@ void DBImpl::DoBackgroundAlignment(std::shared_ptr<RemoteMemTableMetaData> meta)
     }
 }
 
+static PayloadGarbageEstimate CurrentPayloadGarbage(
+    Version* current, const std::vector<std::shared_ptr<RemoteMemTableMetaData>>& selected) {
+    std::vector<PayloadGarbageFile> files;
+    for(int level=0;level<config::kNumLevels;++level)
+      for(const auto& file:current->FilesForSpaceGc(level))files.push_back(file->GarbageAccountingFile());
+    std::unordered_set<uint64_t> owners;
+    for(const auto& file:selected)
+      for(const auto& ref:file->GarbageAccountingFile().references)owners.insert(ref.owner);
+    return PayloadGarbageAccounting(files).ForOwners(owners);
+}
+
 bool DBImpl::ShouldTriggerDataAlignment(std::shared_ptr<RemoteMemTableMetaData> meta) {
     // 1. 🛡️ 并发护盾：如果该虚拟表正在被 IndexMerge 或其他后台线程操作，直接放过它！
     if (meta->UnderCompaction) {
         return false;
     }
 
-    // 2. 获取真实的物理占用大小与逻辑大小
-    uint64_t physical_pinned_size = meta->physical_size; 
-    uint64_t logical_size = meta->file_size;
-
-    // 3. 计算历史垃圾率
-    double garbage_ratio = 0.0;
-    if (physical_pinned_size > logical_size) {
-        garbage_ratio = static_cast<double>(physical_pinned_size - logical_size) / physical_pinned_size;
-    }
+    const auto payload_garbage=CurrentPayloadGarbage(versions_->current(),{meta});
+    if(!payload_garbage.valid)return false;
+    const double garbage_ratio=payload_garbage.ratio();
 
     // 4. 🌟 真正的 Scan 性能杀手：物理跳转次数 (守护读性能)
     uint64_t jumps = meta->jump_count;
@@ -4971,11 +5061,13 @@ bool DBImpl::ShouldTriggerDataAlignment(std::shared_ptr<RemoteMemTableMetaData> 
     bool need_alignment = (garbage_ratio >= options_.garbage_ratio_threshold) || 
                           (jumps >= options_.jump_count_threshold);
 
+    if (FlexCompStats::LoggingEnabled()) {
     std::cout << "📊 [Alignment Score] Table: " << meta->number 
               << " | Garbage: " << garbage_ratio * 100 << "%"
               << " | Scan Jumps: " << jumps 
               << " | Trigger? " << (need_alignment ? "YES 🚀" : "NO 💤") 
               << std::endl;
+    }
 
     // 5. 🔒 宣告主权：如果决定触发 DataAlignment，立即将该表标记为“正在合并”
     if (need_alignment) {
@@ -4986,7 +5078,18 @@ bool DBImpl::ShouldTriggerDataAlignment(std::shared_ptr<RemoteMemTableMetaData> 
 }
 
 bool DBImpl::ShouldTriggerGroupDataAlignment(int level, const std::vector<std::shared_ptr<RemoteMemTableMetaData>>& group_metas) {
-    if (group_metas.empty()) return false;
+    const auto group_skip = [this, level, &group_metas](const char* reason) {
+        if (FlexCompStats::LoggingEnabled()) {
+        std::fprintf(stderr, "[FlexCompAlignmentCheck] node_id=%u db=%p event=group_skip level=%d reason=%s tables=%zu total_jumps=not_evaluated jump_threshold=%llu\n",
+            static_cast<unsigned>(RDMA_Manager::node_id), static_cast<void*>(this),
+            level, reason, group_metas.size(),
+            static_cast<unsigned long long>(options_.jump_count_threshold));
+        }
+    };
+    if (group_metas.empty()) {
+        group_skip("empty_group");
+        return false;
+    }
 
     // 🔒 依然需要大锁，保护 Version 读取和并发状态评估
     // std::lock_guard<std::mutex> lock(superversion_memlist_mtx);
@@ -4996,37 +5099,44 @@ bool DBImpl::ShouldTriggerGroupDataAlignment(int level, const std::vector<std::s
     // 🌟 保留这个判断作为双保险：
     // 如果原生的 IndexMerge 还在收尾，或者碰巧有残留，立刻退让
     if (!current->in_progress[level].empty()) {
+        group_skip("index_merge_in_progress");
         return false;
     }
 
     // 🛡️ 检查文件锁：防其他并发任务撞车
     for (const auto& meta : group_metas) {
         if (meta->UnderCompaction) {
+            group_skip("table_under_compaction");
             return false;
         }
     }
 
-    uint64_t total_physical_size = 0;
-    uint64_t total_logical_size = 0;
-    uint64_t total_jumps = 0;
+    const auto payload_garbage=CurrentPayloadGarbage(current,group_metas);
+    if(!payload_garbage.valid){group_skip("invalid_payload_accounting");return false;}
+    const uint64_t total_physical_size=payload_garbage.physical_bytes;
+    const uint64_t total_logical_size=payload_garbage.referenced_bytes;
+    uint64_t total_jumps=0;
+    for(const auto& meta:group_metas)total_jumps+=meta->jump_count;
+    const double group_garbage_ratio=payload_garbage.ratio();
 
-    // 🌍 宏观累加：把这一批兄弟表当成一个巨大的虚拟表来算总账
-    for (const auto& meta : group_metas) {
-        total_physical_size += meta->physical_size;
-        total_logical_size += meta->file_size;
-        total_jumps += meta->jump_count;
-    }
-
-    // 计算这整个 Sorted Run（家族）的历史垃圾率
-    double group_garbage_ratio = 0.0;
-    if (total_physical_size > total_logical_size) {
-        group_garbage_ratio = static_cast<double>(total_physical_size - total_logical_size) / total_physical_size;
-    }
-
-    bool need_alignment = (group_garbage_ratio >= /*options_.garbage_ratio_threshold*/1) || 
+    bool need_alignment = (group_garbage_ratio >= options_.garbage_ratio_threshold) || 
                           (total_jumps >= options_.jump_count_threshold);
 
     uint64_t run_id = group_metas[0]->sub_level_id; // 家族钢印
+
+    if (FlexCompStats::LoggingEnabled()) {
+    std::fprintf(stderr, "[FlexCompAlignmentCheck] node_id=%u db=%p event=group_evaluated level=%d run_id=%llu first_table=%llu tables=%zu total_jumps=%llu jump_threshold=%llu physical_bytes=%llu logical_bytes=%llu garbage_ratio=%.9f effective_garbage_threshold=configured configured_garbage_threshold=%.9f trigger_by_jumps=%u trigger_by_garbage=%u decision=%s\n",
+        static_cast<unsigned>(RDMA_Manager::node_id), static_cast<void*>(this), level,
+        static_cast<unsigned long long>(run_id),
+        static_cast<unsigned long long>(group_metas[0]->number), group_metas.size(),
+        static_cast<unsigned long long>(total_jumps),
+        static_cast<unsigned long long>(options_.jump_count_threshold),
+        static_cast<unsigned long long>(total_physical_size),
+        static_cast<unsigned long long>(total_logical_size), group_garbage_ratio,
+        options_.garbage_ratio_threshold,
+        static_cast<unsigned>(total_jumps >= options_.jump_count_threshold),
+        static_cast<unsigned>(group_garbage_ratio >= options_.garbage_ratio_threshold), need_alignment ? "trigger" : "below_threshold");
+    }
 
     // std::cout << "📊 [Group Alignment Score] Run ID: " << run_id 
     //           << " | Tables: " << group_metas.size()
@@ -5086,9 +5196,6 @@ Status DBImpl::DoCompactionWork(CompactionState* compact) {
   SequenceNumber last_sequence_for_key = kMaxSequenceNumber;
   std::string key;
   assert(input->Valid());
-#ifndef NDEBUG
-  printf("first key is %s", input->key().ToString().c_str());
-#endif
   while (input->Valid() && !shutting_down_.load(std::memory_order_acquire)) {
     key = input->key().ToString();
     assert(input->Valid());
@@ -5350,7 +5457,9 @@ Iterator* DBImpl::NewInternalIterator(const ReadOptions& options,
 //  mem->Ref();
 //  imm
   imm->AddIteratorsToList(&list);
+  const size_t scan_sst_begin = list.size();
   current->AddIterators(options, &list);
+  ScanRdmaStats::RegisterRootChildren(list.data(), list.size(), scan_sst_begin);
   Iterator* internal_iter =
       NewMergingIterator(&internal_comparator_, &list[0], list.size());
 //  versions_->current()->Ref(0);
@@ -6078,6 +6187,14 @@ WriteBatch* DBImpl::BuildBatchGroup(Writer** last_writer) {
 
 bool DBImpl::GetProperty(const Slice& property, std::string* value) {
   value->clear();
+  if (property == Slice("TimberSaw.flexcomp-stats")) {
+    *value = FlexCompStats::Get().Snapshot(RDMA_Manager::node_id);
+    return true;
+  }
+  if (property == Slice("TimberSaw.version-space")) {
+    *value = versions_->SpaceSnapshotJSON();
+    return true;
+  }
 
 //  MutexLock l(&undefine_mutex);
   MemTable* mem = mem_.load();

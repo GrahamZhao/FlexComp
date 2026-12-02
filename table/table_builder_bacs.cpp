@@ -5,8 +5,77 @@
 #include "table_builder_bacs.h"
 #include "table/block.h"
 #include "db/dbformat.h"
+#include <algorithm>
 #include <cassert>
+#include <cstdio>
+#include <cstdlib>
+#include <unistd.h>
 namespace TimberSaw {
+
+namespace {
+
+[[noreturn]] void AbortBacsBounds(const char* buffer_name, size_t size,
+                                  size_t capacity) {
+  fprintf(stderr,
+          "[RDMA FATAL] TableBuilder_BACS %s exceeds its registered slot: "
+          "size=%zu capacity=%zu\n",
+          buffer_name, size, capacity);
+  fflush(nullptr);
+  _exit(EXIT_FAILURE);
+}
+
+[[noreturn]] void AbortBacsIndexOrder(int order, const Slice& previous,
+                                      const Slice& current) {
+  fprintf(stderr,
+          "[INDEX BUILD FATAL] TableBuilder_BACS received a non-increasing "
+          "index key: comparator_result=%d previous_size=%zu "
+          "current_size=%zu\n",
+          order, previous.size(), current.size());
+  fprintf(stderr, "previous_key_hex=");
+  for (size_t i = 0; i < previous.size(); ++i) {
+    fprintf(stderr, "%02x", static_cast<unsigned char>(previous.data()[i]));
+  }
+  fprintf(stderr, "\ncurrent_key_hex=");
+  for (size_t i = 0; i < current.size(); ++i) {
+    fprintf(stderr, "%02x", static_cast<unsigned char>(current.data()[i]));
+  }
+  fprintf(stderr, "\n");
+  fflush(nullptr);
+  _exit(EXIT_FAILURE);
+}
+
+size_t BacsSlotCapacity(const std::shared_ptr<RDMA_Manager>& rdma_mg,
+                        const ibv_mr* local_mr, Chunk_type chunk_type) {
+  if (local_mr == nullptr || local_mr->addr == nullptr ||
+      local_mr->lkey == 0) {
+    AbortBacsBounds("local MR validation", 0, 0);
+  }
+  return std::min(local_mr->length,
+                  rdma_mg->name_to_chunksize.at(chunk_type));
+}
+
+void ValidateBacsIndexAppend(const std::shared_ptr<RDMA_Manager>& rdma_mg,
+                             const ibv_mr* index_mr,
+                             const BlockBuilder* index_block,
+                             const Slice& key, size_t value_size) {
+  const size_t capacity =
+      BacsSlotCapacity(rdma_mg, index_mr, FlushBuffer);
+  // Three varint32 fields, one possible restart offset, and the final block
+  // trailer.  This is deliberately conservative so the Slice-backed builder
+  // never writes beyond the registered local MR before Finish() can check it.
+  const size_t append_upper_bound =
+      key.size() + value_size + 3 * 5 + sizeof(uint32_t) +
+      kBlockTrailerSize;
+  const size_t current_size = index_block->CurrentSizeEstimate();
+  if (current_size > capacity ||
+      append_upper_bound > capacity - current_size) {
+    AbortBacsBounds("index append", current_size + append_upper_bound,
+                    capacity);
+  }
+}
+
+}  // namespace
+
 //TOthink: how to save the remote mr?
 //TOFIX : now we suppose the index and filter block will not over the write buffer.
 // TODO: make the Option of tablebuilder a pointer avoiding large data copying
@@ -138,6 +207,8 @@ struct TableBuilder_BACS::Rep {
   uint8_t target_node_id_;
 
   bool use_rdma_for_building_;
+  std::unordered_set<uint64_t> referenced_source_files;
+  std::unordered_map<uint64_t,uint64_t> referenced_source_bytes;
   ~Rep() {
     auto& rdma_mg = options.env->rdma_mg;
 
@@ -239,9 +310,20 @@ void TableBuilder_BACS::AddwithFileNum(const Slice& key, const Slice& value, uin
   // *           if not, the flush temporal buffer content to the remote memory.
 
 
-  if ((r->offset - r->offset_last_flushed + key.size() + value.size() + 2*sizeof(uint32_t)) >  r->local_data_mr[0]->length) {
-    FlushData();// reset the buffer inside
-
+  const std::shared_ptr<RDMA_Manager> rdma_mg = r->options.env->rdma_mg;
+  const size_t data_capacity =
+      BacsSlotCapacity(rdma_mg, r->local_data_mr[0], FlushBuffer);
+  const size_t entry_size =
+      key.size() + value.size() + 2 * sizeof(uint32_t);
+  const size_t buffered_size = r->offset - r->offset_last_flushed;
+  if (entry_size > data_capacity) {
+    AbortBacsBounds("single data entry", entry_size, data_capacity);
+  }
+  if (buffered_size > data_capacity) {
+    AbortBacsBounds("data buffer", buffered_size, data_capacity);
+  }
+  if (entry_size > data_capacity - buffered_size) {
+    FlushData();  // Reset the Slice onto the next fixed-size local slot.
   }
 //  const size_t estimated_block_size = r->data_block->CurrentSizeEstimate();
 //  if (estimated_block_size + key.size() + value.size() +sizeof(size_t) + kBlockTrailerSize >= r->options.block_size) {
@@ -265,7 +347,8 @@ void TableBuilder_BACS::AddwithFileNum(const Slice& key, const Slice& value, uin
     r->pending_data_handle.set_size(key.size() + value.size() + 2*sizeof(uint32_t));
     r->pending_data_handle.EncodeTo(&handle_encoding);
 
-    
+    ValidateBacsIndexAppend(rdma_mg, r->local_index_mr[0], r->index_block,
+                            key, handle_encoding.size());
     r->index_block->Add(key, Slice(handle_encoding));
   }
 
@@ -292,9 +375,15 @@ void TableBuilder_BACS::AddIndex(const Slice& key, const Slice& value) {
   assert(!r->closed);
   if (!ok()) return;
 
-  // Enforce key ordering (same as Add)
+  // Enforce key ordering in Release builds as well.  BlockBuilder's original
+  // check is an assertion, so a Release compute node used to silently create
+  // an unsorted virtual index when an invalid concatenating iterator was used.
   if (r->num_entries > 0) {
-    assert(r->options.comparator->Compare(key, Slice(r->last_key)) > 0);
+    const int order =
+        r->options.comparator->Compare(key, Slice(r->last_key));
+    if (order <= 0) {
+      AbortBacsIndexOrder(order, Slice(r->last_key), key);
+    }
   }
 
   // zqy: 采用全新的 64位组合键解码方式
@@ -307,6 +396,8 @@ void TableBuilder_BACS::AddIndex(const Slice& key, const Slice& value) {
   }
 
   r->offset += bhandle.size();
+  r->referenced_source_files.insert(bhandle.offset() >> 32);
+  r->referenced_source_bytes[bhandle.offset() >> 32] += bhandle.size();
 
   //  Skip all data buffer operations:
   //   - no PutFixed32
@@ -315,6 +406,11 @@ void TableBuilder_BACS::AddIndex(const Slice& key, const Slice& value) {
 
   //  But still add to index block — use user-provided 'value' directly!
   //    This 'value' should be: [orig_file_num (8B)][offset (8B)][size (4B)]
+  if (r->use_rdma_for_building_) {
+    const std::shared_ptr<RDMA_Manager> rdma_mg = r->options.env->rdma_mg;
+    ValidateBacsIndexAppend(rdma_mg, r->local_index_mr[0], r->index_block,
+                            key, value.size());
+  }
   r->index_block->Add(key, value);
 
   //  Also add to filter block (if exists), using user key
@@ -335,6 +431,17 @@ void TableBuilder_BACS::FinishAndGetDataIndexBlock(BlockBuilder* block, BlockHan
                                                    Block** safe_index_block) {
   assert(ok());
   Rep* r = rep_;
+  size_t index_capacity = 0;
+  if (r->use_rdma_for_building_) {
+    index_capacity = BacsSlotCapacity(r->options.env->rdma_mg,
+                                      r->local_index_mr[0], FlushBuffer);
+    const size_t finished_upper_bound =
+        block->CurrentSizeEstimate() + kBlockTrailerSize;
+    if (finished_upper_bound > index_capacity) {
+      AbortBacsBounds("index finish", finished_upper_bound,
+                      index_capacity);
+    }
+  }
   block->Finish();
 
   Slice* raw = &(r->index_block->buffer);
@@ -360,7 +467,10 @@ void TableBuilder_BACS::FinishAndGetDataIndexBlock(BlockBuilder* block, BlockHan
     block_contents->append(trailer, kBlockTrailerSize);
   }
   
-  assert(block_contents->size() <= r->local_index_mr.at(0)->length);
+  if (r->use_rdma_for_building_ &&
+      block_contents->size() > index_capacity) {
+    AbortBacsBounds("index block", block_contents->size(), index_capacity);
+  }
   r->compressed_output.clear();
   block_size = block_contents->size();
   block->Reset_Forward(); 
@@ -494,9 +604,20 @@ void TableBuilder_BACS::Add(const Slice& key, const Slice& value) {
   // *           if not, the flush temporal buffer content to the remote memory.
 
 
-  if ((r->offset - r->offset_last_flushed + key.size() + value.size() + 2*sizeof(uint32_t)) >  r->local_data_mr[0]->length) {
-    FlushData();// reset the buffer inside
-
+  const std::shared_ptr<RDMA_Manager> rdma_mg = r->options.env->rdma_mg;
+  const size_t data_capacity =
+      BacsSlotCapacity(rdma_mg, r->local_data_mr[0], FlushBuffer);
+  const size_t entry_size =
+      key.size() + value.size() + 2 * sizeof(uint32_t);
+  const size_t buffered_size = r->offset - r->offset_last_flushed;
+  if (entry_size > data_capacity) {
+    AbortBacsBounds("single data entry", entry_size, data_capacity);
+  }
+  if (buffered_size > data_capacity) {
+    AbortBacsBounds("data buffer", buffered_size, data_capacity);
+  }
+  if (entry_size > data_capacity - buffered_size) {
+    FlushData();  // Reset the Slice onto the next fixed-size local slot.
   }
 //  const size_t estimated_block_size = r->data_block->CurrentSizeEstimate();
 //  if (estimated_block_size + key.size() + value.size() +sizeof(size_t) + kBlockTrailerSize >= r->options.block_size) {
@@ -514,6 +635,8 @@ void TableBuilder_BACS::Add(const Slice& key, const Slice& value) {
     r->pending_data_handle.set_size(key.size() + value.size() + 2*sizeof(uint32_t));
     r->pending_data_handle.EncodeTo(&handle_encoding);
 
+    ValidateBacsIndexAppend(rdma_mg, r->local_index_mr[0], r->index_block,
+                            key, handle_encoding.size());
     r->index_block->Add(key, Slice(handle_encoding));
 
 
@@ -631,6 +754,13 @@ void TableBuilder_BACS::FinishDataIndexBlock(BlockBuilder* block,
   //    crc: uint32
   assert(ok());
   Rep* r = rep_;
+  const size_t index_capacity = BacsSlotCapacity(
+      r->options.env->rdma_mg, r->local_index_mr[0], FlushBuffer);
+  const size_t finished_upper_bound =
+      block->CurrentSizeEstimate() + kBlockTrailerSize;
+  if (finished_upper_bound > index_capacity) {
+    AbortBacsBounds("index finish", finished_upper_bound, index_capacity);
+  }
   block->Finish();
 
   Slice* raw = &(r->index_block->buffer);
@@ -664,7 +794,9 @@ void TableBuilder_BACS::FinishDataIndexBlock(BlockBuilder* block,
     EncodeFixed32(trailer + 1, crc32c::Mask(crc));
     block_contents->append(trailer, kBlockTrailerSize);
   }
-  assert(block_contents->size() <= r->local_index_mr.at(0)->length);
+  if (block_contents->size() > index_capacity) {
+    AbortBacsBounds("index block", block_contents->size(), index_capacity);
+  }
   r->compressed_output.clear();
   block_size = block_contents->size();
   DEBUG_arg("index block size: %zu \n", block_size);
@@ -728,8 +860,13 @@ void TableBuilder_BACS::FinishFilterBlock(FullFilterBlockBuilder* block, BlockHa
 void TableBuilder_BACS::FlushData(){
   Rep* r = rep_;
   size_t msg_size = r->offset - r->offset_last_flushed;
-  ibv_mr* remote_mr = new ibv_mr();
   std::shared_ptr<RDMA_Manager> rdma_mg =  r->options.env->rdma_mg;
+  const size_t capacity =
+      BacsSlotCapacity(rdma_mg, r->local_data_mr[0], FlushBuffer);
+  if (msg_size == 0 || msg_size > capacity) {
+    AbortBacsBounds("data flush", msg_size, capacity);
+  }
+  ibv_mr* remote_mr = new ibv_mr();
   rdma_mg->Allocate_Remote_RDMA_Slot(*remote_mr, rep_->target_node_id_,
                                      FlushBuffer);
   //TOTHINK: check the logic below.
@@ -822,8 +959,13 @@ void TableBuilder_BACS::FlushData(){
 }
 void TableBuilder_BACS::FlushDataIndex(size_t msg_size) {
   Rep* r = rep_;
-  ibv_mr* remote_mr = new ibv_mr();
   std::shared_ptr<RDMA_Manager> rdma_mg =  r->options.env->rdma_mg;
+  const size_t capacity =
+      BacsSlotCapacity(rdma_mg, r->local_index_mr[0], FlushBuffer);
+  if (msg_size == 0 || msg_size > capacity) {
+    AbortBacsBounds("index flush", msg_size, capacity);
+  }
+  ibv_mr* remote_mr = new ibv_mr();
   rdma_mg->Allocate_Remote_RDMA_Slot(*remote_mr, rep_->target_node_id_,
                                      FlushBuffer);
   rdma_mg->RDMA_Write(remote_mr, r->local_index_mr[0], msg_size,
@@ -853,8 +995,13 @@ void TableBuilder_BACS::FlushDataIndex(size_t msg_size) {
 }
 void TableBuilder_BACS::FlushFilter(size_t& msg_size) {
   Rep* r = rep_;
-  ibv_mr* remote_mr = new ibv_mr();
   std::shared_ptr<RDMA_Manager> rdma_mg =  r->options.env->rdma_mg;
+  const size_t capacity =
+      BacsSlotCapacity(rdma_mg, r->local_filter_mr[0], FilterChunk);
+  if (msg_size == 0 || msg_size > capacity) {
+    AbortBacsBounds("filter flush", msg_size, capacity);
+  }
+  ibv_mr* remote_mr = new ibv_mr();
   rdma_mg->Allocate_Remote_RDMA_Slot(*remote_mr, rep_->target_node_id_,
                                      FilterChunk);
   rdma_mg->RDMA_Write(remote_mr, r->local_filter_mr[0], msg_size,
@@ -1003,6 +1150,12 @@ void TableBuilder_BACS::Abandon() {
 uint64_t TableBuilder_BACS::NumEntries() const { return rep_->num_entries; }
 
 uint64_t TableBuilder_BACS::FileSize() const { return rep_->offset; }
+const std::unordered_map<uint64_t,uint64_t>& TableBuilder_BACS::ReferencedSourceBytes() const {
+  return rep_->referenced_source_bytes;
+}
+const std::unordered_set<uint64_t>& TableBuilder_BACS::ReferencedSourceFiles() const {
+  return rep_->referenced_source_files;
+}
 Block* TableBuilder_BACS::IndexBlock() const { 
   if (rep_->index_block == nullptr) return nullptr;
 
@@ -1014,10 +1167,6 @@ Block* TableBuilder_BACS::IndexBlock() const {
   return new Block(raw_index, TimberSaw::IndexBlock, true);
 }
 
-void TableBuilder_BACS::AbandonBlocks() const {
-  rep_->index_block = nullptr;
-  rep_->filter_block = nullptr;
-}
 
 FullFilterBlockReader* TableBuilder_BACS::FilterBlock() const {
   if (!rep_->options.filter_policy || !rep_->filter_block) return nullptr;

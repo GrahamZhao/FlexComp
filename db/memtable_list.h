@@ -5,6 +5,7 @@
 //
 #pragma once
 
+#include <atomic>
 #include <deque>
 #include <limits>
 #include <list>
@@ -182,7 +183,7 @@ class MemTableListVersion {
   // and not-yet-flushed tables).
   const int64_t max_write_buffer_size_to_maintain_;
 
-  int refs_ = 0;
+  std::atomic<int> refs_{0};
 
   size_t* parent_memtable_list_memory_usage_;
 };

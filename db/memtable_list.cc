@@ -74,18 +74,16 @@ MemTableListVersion::MemTableListVersion(
       parent_memtable_list_memory_usage_(parent_memtable_list_memory_usage) {
   assert(max_write_buffer_size_to_maintain_ < 64ull * 1024*1024*100);
 }
-//TODO: make refs_ a atomic pointer, all the refs_ should be atomic pointer in
-// this project.  If we can make sure the reference counter can not be 0 then, we can
-// avoid using lock for the reference and dereference
-void MemTableListVersion::Ref() { ++refs_; }
+// Readers already own a live SuperVersion or iterator reference when pinning.
+void MemTableListVersion::Ref() {
+  refs_.fetch_add(1, std::memory_order_relaxed);
+}
 
 // called by superversion::clean()
 void MemTableListVersion::Unref(autovector<MemTable*>* to_delete) {
-  assert(refs_ >= 1);
-  --refs_;
-  assert(memlist_.size() <= 32);
-  assert(memlist_history_.size() <= 32);
-  if (refs_ == 0) {
+  const int previous_refs = refs_.fetch_sub(1, std::memory_order_acq_rel);
+  assert(previous_refs >= 1);
+  if (previous_refs == 1) {
     //Unref all the memtable in the memtable list.
     for (const auto& m : memlist_) {
       m->Unref();
@@ -228,8 +226,9 @@ uint64_t MemTableListVersion::GetTotalNumEntries() const {
 void MemTableListVersion::AddIteratorsToList(
     std::vector<Iterator*>* list) {
 //  int iter_num = memlist_.size();
+  // The parent iterator pins this entire version until all child iterators
+  // are destroyed. Do not acquire unbalanced references per child.
   for (auto iter : memlist_) {
-    this->Ref();
     list->push_back(iter->NewIterator());
   }
 }
@@ -266,7 +265,7 @@ void MemTableListVersion::AddIteratorsToList(
 
 // caller is responsible for referencing m
 void MemTableListVersion::Add(MemTable* m) {
-  assert(refs_ == 1);  // only when refs_ == 1 is MemTableListVersion mutable
+  assert(refs_.load(std::memory_order_acquire) == 1);  // only when refs_ == 1 is MemTableListVersion mutable
   AddMemTable(m);
   TrimHistory(m->ApproximateMemoryUsage());
 }
@@ -276,7 +275,7 @@ void MemTableListVersion::Add(MemTable* m) {
 void MemTableListVersion::Remove(MemTable* m) {
   // THIS SHOULD be protected by a lock.
 
-  assert(refs_ == 1);  // only when refs_ == 1 is MemTableListVersion mutable
+  assert(refs_.load(std::memory_order_acquire) == 1);  // only when refs_ == 1 is MemTableListVersion mutable
   memlist_.remove(m);
 
 //  m->MarkFlushed();
@@ -315,18 +314,26 @@ size_t MemTableListVersion::ApproximateMemoryUsageExcludingLast() const {
 }
 
 bool MemTableListVersion::MemtableLimitExceeded(size_t usage) {
+  bool size_limit_exceeded = false;
   if (max_write_buffer_size_to_maintain_ > 0) {
     // calculate the total memory usage after dropping the oldest flushed
     // memtable, compare with max_write_buffer_size_to_maintain_ to decide
     // whether to trim history
-    return ApproximateMemoryUsageExcludingLast() + usage >=
-           static_cast<size_t>(max_write_buffer_size_to_maintain_);
-  } else if (max_write_buffer_number_to_maintain_ > 0) {
-    return memlist_.size() + memlist_history_.size() >
-           static_cast<size_t>(max_write_buffer_number_to_maintain_);
-  } else {
-    return false;
+    size_limit_exceeded =
+        ApproximateMemoryUsageExcludingLast() + usage >=
+        static_cast<size_t>(max_write_buffer_size_to_maintain_);
   }
+
+  bool count_limit_exceeded = false;
+  if (max_write_buffer_number_to_maintain_ > 0) {
+    count_limit_exceeded =
+        memlist_.size() + memlist_history_.size() >
+        static_cast<size_t>(max_write_buffer_number_to_maintain_);
+  }
+
+  // Both limits can be configured at the same time. Enforce the tighter one
+  // so the count limit is not silently ignored whenever a byte limit exists.
+  return size_limit_exceeded || count_limit_exceeded;
 }
 
 // Make sure we don't use up too much space in history
@@ -598,7 +605,7 @@ void MemTableList::UpdateCachedValuesFromMemTableListVersion() {
 //}
 
 void MemTableList::InstallNewVersion() {
-  if (current_.load()->refs_ == 1) {
+  if (current_.load()->refs_.load(std::memory_order_acquire) == 1) {
     // we're the only one using the version, just keep using it
   } else {
     // somebody else holds the current version, we need to create new one

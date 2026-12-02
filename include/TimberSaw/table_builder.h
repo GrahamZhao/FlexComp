@@ -1,3 +1,5 @@
+#include <unordered_set>
+#include <unordered_map>
 //
 // Created by ruihong on 8/13/21.
 //
@@ -87,8 +89,15 @@ class TimberSaw_EXPORT TableBuilder {
   // Size of the file generated so far.  If invoked after a successful
   // Finish() call, returns the size of the final generated file.
   virtual uint64_t FileSize() const=0;
+  virtual const std::unordered_map<uint64_t,uint64_t>& ReferencedSourceBytes() const {
+    static const std::unordered_map<uint64_t,uint64_t> empty;
+    return empty;
+  }
+  virtual const std::unordered_set<uint64_t>& ReferencedSourceFiles() const {
+    static const std::unordered_set<uint64_t> empty;
+    return empty;
+  }
   virtual Block* IndexBlock() const {};
-  virtual void AbandonBlocks() const {};
   virtual FullFilterBlockReader* FilterBlock() const {};
   virtual Status FinishAndGetMeta(Block** safe_index_block, 
                               FullFilterBlockReader** safe_filter_block) {};

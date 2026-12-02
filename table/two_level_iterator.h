@@ -124,6 +124,10 @@ class TwoLevelIterator : public Iterator {
     assert(Valid());
     return data_iter_.value();
   }
+  size_t value_size_hint() const override {
+    assert(Valid());
+    return data_iter_.value_size_hint();
+    }
   Status status() const override {
     // It'd be nice if status() returned a const Status& instead of a Status
     if (!index_iter_.status().ok()) {
@@ -185,6 +189,10 @@ class TwoLevelFileIterator : public Iterator {
     assert(Valid());
     return data_iter_.value();
   }
+  size_t value_size_hint() const override {
+    assert(Valid());
+    return data_iter_.value_size_hint();
+    }
   Status status() const override {
     // It'd be nice if status() returned a const Status& instead of a Status
     if (!index_iter_.status().ok()) {
@@ -239,6 +247,10 @@ class TwoLevelIndexIterator : public Iterator {
     assert(Valid());
     return data_iter_.value();
   }
+  size_t value_size_hint() const override {
+    assert(Valid());
+    return data_iter_.value_size_hint();
+    }
   Status status() const override {
     // It'd be nice if status() returned a const Status& instead of a Status
     if (!index_iter_.status().ok()) {

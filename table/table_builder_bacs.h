@@ -88,8 +88,11 @@ class TimberSaw_EXPORT TableBuilder_BACS : public TableBuilder{
   // Size of the file generated so far.  If invoked after a successful
   // Finish() call, returns the size of the final generated file.
   uint64_t FileSize() const override;
+  // Return independently owned copies. The caller owns the returned blocks;
+  // this builder retains its original buffers until destruction.
+  const std::unordered_set<uint64_t>& ReferencedSourceFiles() const override;
+  const std::unordered_map<uint64_t,uint64_t>& ReferencedSourceBytes() const override;
   Block* IndexBlock() const override;
-  void AbandonBlocks() const override;
   FullFilterBlockReader* FilterBlock() const override;
   Status FinishAndGetMeta(Block** safe_index_block, 
                               FullFilterBlockReader** safe_filter_block) override;

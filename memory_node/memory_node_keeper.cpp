@@ -1,3 +1,4 @@
+#include "util/flexcomp_stats.h"
 //
 // Created by ruihong on 7/29/21.
 //
@@ -44,7 +45,8 @@ TimberSaw::Memory_Node_Keeper::Memory_Node_Keeper(bool use_sub_compaction,
     size_t table_size = 10*1024*1024;
     rdma_mg = std::make_shared<RDMA_Manager>(config, table_size); //set memory server node id as 1.
 //    rdma_mg = new RDMA_Manager(config, table_size);
-    rdma_mg->Mempool_initialize(FlushBuffer, RDMA_WRITE_BLOCK, RDMA_WRITE_BLOCK * 256);
+    rdma_mg->Mempool_initialize(FlushBuffer, RDMA_WRITE_BLOCK,
+                                RDMA_WRITE_POOL_SIZE);
     if (opts->compression != kNoCompression) {
       rdma_mg->Mempool_initialize(FilterChunk, FILTER_BLOCK_COMPRESSION, FILTER_BLOCK_COMPRESSION * 256);
     }else{
@@ -52,6 +54,10 @@ TimberSaw::Memory_Node_Keeper::Memory_Node_Keeper(bool use_sub_compaction,
     }
     rdma_mg->Mempool_initialize(IndexChunk, INDEX_BLOCK_BIG, INDEX_BLOCK_BIG * 64);
     rdma_mg->Mempool_initialize(IndexChunk_Small, INDEX_BLOCK_SMALL, INDEX_BLOCK_SMALL * 256);
+    rdma_mg->Mempool_initialize(AlignmentIndex64K, 64 * 1024, 64 * 1024 * 1024);
+    rdma_mg->Mempool_initialize(AlignmentIndex1M, 1024 * 1024, 64 * 1024 * 1024);
+    rdma_mg->Mempool_initialize(AlignmentData1M, 1024 * 1024, 64 * 1024 * 1024);
+    rdma_mg->Mempool_initialize(AlignmentData4M, 4 * 1024 * 1024, 64 * 1024 * 1024);
 
 //    rdma_mg->Mempool_initialize(FlushBuffer, RDMA_WRITE_BLOCK, 0);
     //TODO: actually we don't need Prefetch buffer.
@@ -463,11 +469,11 @@ void Memory_Node_Keeper::UnpinSSTables_RPC(VersionEdit_Merger* edit_merger,
   asm volatile ("sfence\n" : : );
   asm volatile ("lfence\n" : : );
   asm volatile ("mfence\n" : : );
-  rdma_mg->post_send<RDMA_Request>(&send_mr, target_node_id, client_ip);
   //TODO: Think of a better way to avoid deadlock and guarantee the same
   // sequence of verision edit between compute node and memory server.
   ibv_wc wc[2] = {};
-  if (rdma_mg->poll_completion(wc, 1, client_ip, true, target_node_id)){
+  if (rdma_mg->post_send_and_poll<RDMA_Request>(
+          &send_mr, target_node_id, client_ip, wc, 1)) {
     fprintf(stderr, "failed to poll send for remote memory register\n");
     return;
   }
@@ -534,11 +540,11 @@ void Memory_Node_Keeper::UnpinSSTables_RPC(
   asm volatile ("sfence\n" : : );
   asm volatile ("lfence\n" : : );
   asm volatile ("mfence\n" : : );
-  rdma_mg->post_send<RDMA_Request>(&send_mr, target_node_id, client_ip);
   //TODO: Think of a better way to avoid deadlock and guarantee the same
   // sequence of verision edit between compute node and memory server.
   ibv_wc wc[2] = {};
-  if (rdma_mg->poll_completion(wc, 1, client_ip, true, target_node_id)){
+  if (rdma_mg->post_send_and_poll<RDMA_Request>(
+          &send_mr, target_node_id, client_ip, wc, 1)) {
     fprintf(stderr, "failed to poll send for remote memory register\n");
     return;
   }
@@ -1406,12 +1412,12 @@ Status Memory_Node_Keeper::InstallCompactionResultsToComputePreparation(
     }
 //    rdma_mg_->post_receive(recv_mr, client_ip, sizeof(Computing_to_memory_msg));
     // sync after send & recv buffer creation and receive request posting.
-    rdma_mg->local_mem_pool.reserve(100);
-    if(rdma_mg->pre_allocated_pool.size() < pr_size)
-    {
+    // One shared startup batch; consuming slots must not retrigger 160 GiB.
+    std::call_once(preregistration_once_, [this] {
       std::unique_lock<std::shared_mutex> lck(rdma_mg->local_mem_mutex);
+      rdma_mg->local_mem_pool.reserve(100);
       rdma_mg->Preregister_Memory(pr_size);
-    }
+    });
     if (rdma_mg->sock_sync_data(socket_fd, 1, temp_send,
                        temp_receive)) /* just send a dummy char back and forth */
       {
@@ -1422,19 +1428,23 @@ Status Memory_Node_Keeper::InstallCompactionResultsToComputePreparation(
 //    close(socket_fd);
     //  post_send<int>(res->mr_send, client_ip);
     ibv_wc wc[3] = {};
-    rdma_mg->connection_counter.fetch_add(1);
+    const uint64_t connected =
+        rdma_mg->connection_counter.fetch_add(1, std::memory_order_acq_rel) + 1;
 //    std::thread* thread_sync;
     printf("\ncheckpoint4\n");
-    if (rdma_mg->connection_counter.load() == rdma_mg->compute_nodes.size()
-        && rdma_mg->node_id == 0){
+    if (connected >= rdma_mg->compute_nodes.size() && rdma_mg->node_id == 0) {
+      bool expected = false;
+      if (rdma_mg->compute_barrier_started.compare_exchange_strong(
+              expected, true, std::memory_order_acq_rel)) {
       printf("[MN sync] starting reusable compute barrier thread after %" PRIu64
              "/%zu compute nodes connected\n",
-             rdma_mg->connection_counter.load(),
+             connected,
              rdma_mg->compute_nodes.size());
       fflush(stdout);
       std::thread thread_sync(&RDMA_Manager::sync_with_computes_Mside, rdma_mg.get());
       //Need to be detached.
       thread_sync.detach();
+      }
     }
     //  if(poll_completion(wc, 2, client_ip))
     //    printf("The main qp not create correctly");
@@ -1455,7 +1465,7 @@ Status Memory_Node_Keeper::InstallCompactionResultsToComputePreparation(
 
     // directly start the heart beat from the remote memory side, when all the connection to
     // the compute nodes are ready.
-    if (rdma_mg->connection_counter.load() == rdma_mg->compute_nodes.size()){
+    if (connected >= rdma_mg->compute_nodes.size()) {
       create_cpu_util_heart_beater_sender();
     }
 
@@ -1571,6 +1581,22 @@ Status Memory_Node_Keeper::InstallCompactionResultsToComputePreparation(
         Message_handler_pool_.Schedule(
             &Memory_Node_Keeper::RPC_Garbage_Collection_Dispatch, thread_pool_args);
 //TODO: add a handle function for the option value
+      } else if (receive_msg_buf->command == release_alignment_table) {
+        rdma_mg->post_receive<RDMA_Request>(&recv_mr[buffer_position], compute_node_id, client_ip);
+        uint64_t bytes = 0;
+        const bool ok = rdma_mg->ReleaseAlignmentAllocation(
+            receive_msg_buf->content.unpinned_version_id, compute_node_id, &bytes);
+        ibv_mr reply_mr = {};
+        rdma_mg->Allocate_Local_RDMA_Slot(reply_mr, Message);
+        auto* reply = static_cast<RDMA_Reply*>(reply_mr.addr);
+        *reply = {};
+        reply->content.alignment_release.bytes = bytes;
+        reply->content.alignment_release.ok = ok;
+        reply->received = true;
+        rdma_mg->RDMA_Write(receive_msg_buf->buffer, receive_msg_buf->rkey,
+            &reply_mr, sizeof(RDMA_Reply), client_ip, IBV_SEND_SIGNALED, 1, compute_node_id);
+        rdma_mg->Deallocate_Local_RDMA_Slot(reply_mr.addr, Message);
+        delete receive_msg_buf;
       } else if (receive_msg_buf->command == version_unpin_) {
         rdma_mg->post_receive<RDMA_Request>(&recv_mr[buffer_position],
                                             compute_node_id,
@@ -1861,6 +1887,11 @@ int Memory_Node_Keeper::server_sock_connect(const char* servername, int port) {
   }
 
   void Memory_Node_Keeper::create_cpu_util_heart_beater_sender() {
+    bool expected = false;
+    if (!rdma_mg->cpu_heartbeat_started.compare_exchange_strong(
+            expected, true, std::memory_order_acq_rel)) {
+      return;
+    }
     DEBUG("Create cpu utilization sender\n");
 
     std::thread CPU_utilization_heartbeat([&](){
@@ -1868,6 +1899,13 @@ int Memory_Node_Keeper::server_sock_connect(const char* servername, int port) {
       int print_counter = 0;
       //TODO: REmember to recover the while loop and the continue code below.
       while (1){
+        std::unique_lock<std::mutex> heartbeat_lock(
+            rdma_mg->cpu_heartbeat_lifecycle_mutex);
+        if (rdma_mg->cpu_heartbeat_stop.load(std::memory_order_acquire)) {
+          printf("[MN heartbeat] stop requested; heartbeat sender exiting\n");
+          fflush(stdout);
+          return;
+        }
         double cpu_util_percentage = rdma_mg->rpter.getCurrentValue();
         if (cpu_util_percentage <0){
           continue;
@@ -1890,15 +1928,16 @@ int Memory_Node_Keeper::server_sock_connect(const char* servername, int port) {
 //#endif
 
 
-          rdma_mg->post_send<RDMA_Request>(&send_mr, iter.first, std::string("main"));
           ibv_wc wc[2] = {};
-          if (rdma_mg->poll_completion(wc, 1, std::string("main"), true,
-                                       iter.first)){
+          if (rdma_mg->post_send_and_poll<RDMA_Request>(
+                  &send_mr, iter.first, std::string("main"), wc, 1)) {
             fprintf(stderr, "failed to poll send for remote memory register\n");
             return ;
           }
+          rdma_mg->Deallocate_Local_RDMA_Slot(send_mr.addr, Message);
 
         }
+        heartbeat_lock.unlock();
         std::this_thread::sleep_for(std::chrono::milliseconds(CPU_UTILIZATION_CACULATE_INTERVAL));
       }
 
@@ -2353,7 +2392,7 @@ int Memory_Node_Keeper::server_sock_connect(const char* servername, int port) {
     uint32_t return_payload_size = 0;
 
     // 获取底层单次分配的物理边界（8MB）
-    uint32_t chunk_capacity = rdma_mg->name_to_chunksize.at(FlushBuffer); 
+ 
 
     while (ptr < end_ptr) {
       // 1. 解析头部
@@ -2370,15 +2409,23 @@ int Memory_Node_Keeper::server_sock_connect(const char* servername, int port) {
       char* filter_data = ptr;
       ptr += header->filter_block_size;
 
+      uint64_t total_data_bytes=0;
+      for(uint32_t i=0;i<header->num_regions;++i)total_data_bytes+=regions[i].size;
+      if(total_data_bytes==0 || total_data_bytes>8ull*1024*1024)std::abort();
+      const Chunk_type data_pool=total_data_bytes<=1024*1024 ? AlignmentData1M :
+          total_data_bytes<=4*1024*1024 ? AlignmentData4M : FlushBuffer;
+      const uint32_t chunk_capacity=rdma_mg->name_to_chunksize.at(data_pool);
       // 🌟 4. 动态流式处理 Data 块 (跨界自动切分)
       std::vector<ibv_mr*> table_data_mrs;
       ibv_mr* current_data_mr = nullptr;
       uint32_t current_offset = 0;
 
+      uint64_t stats_data_memcpy_calls = 0;
+      uint64_t stats_data_bytes = 0;
       for (uint32_t i = 0; i < header->num_regions; ++i) {
           if (current_data_mr == nullptr) {
               current_data_mr = new ibv_mr();
-              rdma_mg->Allocate_Local_RDMA_Slot(*current_data_mr, FlushBuffer);
+              rdma_mg->Allocate_Local_RDMA_Slot(*current_data_mr, data_pool);
               current_offset = 0;
           }
 
@@ -2388,15 +2435,21 @@ int Memory_Node_Keeper::server_sock_connect(const char* servername, int port) {
               table_data_mrs.push_back(current_data_mr);
 
               current_data_mr = new ibv_mr();
-              rdma_mg->Allocate_Local_RDMA_Slot(*current_data_mr, FlushBuffer);
+              rdma_mg->Allocate_Local_RDMA_Slot(*current_data_mr, data_pool);
               current_offset = 0;
           }
 
           // 物理拷贝到当前槽位
           memcpy((char*)current_data_mr->addr + current_offset, (void*)regions[i].source_addr, regions[i].size);
+          ++stats_data_memcpy_calls;
+          stats_data_bytes += regions[i].size;
           current_offset += regions[i].size;
       }
       
+      FlexCompStats::Get().MnSglCopied(RDMA_Manager::node_id, target_node_id,
+          header->new_file_num, header->num_regions,
+          stats_data_memcpy_calls, stats_data_bytes);
+
       // 收尾：将最后一个数据槽位封口装入
       if (current_data_mr != nullptr) {
           current_data_mr->length = current_offset;
@@ -2404,8 +2457,13 @@ int Memory_Node_Keeper::server_sock_connect(const char* servername, int port) {
       }
 
       // 🌟 5. 分配并拷贝 Index 内存 (带 5 字节 Trailer)
+      const size_t index_bytes = header->index_block_size;
+      const Chunk_type index_pool = index_bytes <= 64 * 1024 ? AlignmentIndex64K :
+          index_bytes <= INDEX_BLOCK_SMALL ? IndexChunk_Small :
+          index_bytes <= 1024 * 1024 ? AlignmentIndex1M : FlushBuffer;
+      if (index_bytes > rdma_mg->name_to_chunksize.at(index_pool)) std::abort();
       ibv_mr* new_index_mr = new ibv_mr();
-      rdma_mg->Allocate_Local_RDMA_Slot(*new_index_mr, FlushBuffer);
+      rdma_mg->Allocate_Local_RDMA_Slot(*new_index_mr, index_pool);
       new_index_mr->length = header->index_block_size;
       if (header->index_block_size > 0) {
           memcpy(new_index_mr->addr, index_data, header->index_block_size);
@@ -2432,6 +2490,13 @@ int Memory_Node_Keeper::server_sock_connect(const char* servername, int port) {
       // 写入流式 Header
       AlignedTableReturnHeader* ret_header = (AlignedTableReturnHeader*)ret_ptr;
       ret_header->file_num = header->new_file_num;
+      std::vector<AlignmentAllocationRegistry::Slot> owned_slots;
+      for (auto mr : table_data_mrs)
+        owned_slots.push_back({mr->addr, data_pool, rdma_mg->name_to_chunksize.at(data_pool)});
+      owned_slots.push_back({new_index_mr->addr, index_pool, rdma_mg->name_to_chunksize.at(index_pool)});
+      if (new_filter_mr)
+        owned_slots.push_back({new_filter_mr->addr, FilterChunk, rdma_mg->name_to_chunksize.at(FilterChunk)});
+      ret_header->allocation_id = rdma_mg->RegisterAlignmentAllocation(target_node_id, std::move(owned_slots));
       
       // 🌟 提取全局 rkey (前提：FlushBuffer 与 FilterChunk 在同一个底层 MR 域)
       // ret_header->rkey = new_index_mr->rkey; 
@@ -2466,6 +2531,10 @@ int Memory_Node_Keeper::server_sock_connect(const char* servername, int port) {
           ret_ptr += sizeof(ChunkMRInfo);
           return_payload_size += sizeof(ChunkMRInfo);
       }
+      // Registry owns the allocations; wire descriptors are copied values.
+      for (auto mr : table_data_mrs) delete mr;
+      delete new_index_mr;
+      delete new_filter_mr;
     }
 
     // ---------------------------------------------------------
@@ -2815,13 +2884,13 @@ int Memory_Node_Keeper::server_sock_connect(const char* servername, int port) {
     send_pointer->content.ive.file_number = file_number;
     send_pointer->content.ive.node_id = node_id;
 //    send_pointer->content.ive.version_id = versions_->version_id;
-    rdma_mg->post_send<RDMA_Request>(&send_mr, target_node_id, client_ip);
-    version_mtx->unlock();
     ibv_wc wc[2] = {};
-    if (rdma_mg->poll_completion(wc, 1, client_ip, true, target_node_id)){
+    if (rdma_mg->post_send_and_poll<RDMA_Request>(
+            &send_mr, target_node_id, client_ip, wc, 1)) {
       fprintf(stderr, "failed to poll send for remote memory register\n");
       return;
     }
+    version_mtx->unlock();
   }else{
     rdma_mg->Allocate_Local_RDMA_Slot(send_mr_ve, Version_edit);
 
@@ -2852,15 +2921,15 @@ int Memory_Node_Keeper::server_sock_connect(const char* servername, int port) {
     asm volatile ("sfence\n" : : );
     asm volatile ("lfence\n" : : );
     asm volatile ("mfence\n" : : );
-    rdma_mg->post_send<RDMA_Request>(&send_mr, target_node_id, client_ip);
     //TODO: Think of a better way to avoid deadlock and guarantee the same
     // sequence of verision edit between compute node and memory server.
-    version_mtx->unlock();
     ibv_wc wc[2] = {};
-    if (rdma_mg->poll_completion(wc, 1, client_ip, true, target_node_id)){
+    if (rdma_mg->post_send_and_poll<RDMA_Request>(
+            &send_mr, target_node_id, client_ip, wc, 1)) {
       fprintf(stderr, "failed to poll send for remote memory register\n");
       return;
     }
+    version_mtx->unlock();
     printf("Request was sent, sub version id is %lu, polled buffer address is %p, checkbyte is %d\n",
            versions_->version_id, &receive_pointer->received, check_byte);
     asm volatile ("sfence\n" : : );
@@ -2892,4 +2961,3 @@ int Memory_Node_Keeper::server_sock_connect(const char* servername, int port) {
   }
 
   }
-

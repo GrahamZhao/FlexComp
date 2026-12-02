@@ -96,7 +96,11 @@ class MergingIterator : public Iterator {
 //        printf("key is %.*s look at here\n", 29, key().data());
 //        printf("key length is %zu" , key().size());
 //        printf("key char pointer is %p", key().data());
-        assert(comparator_->Compare(key(), Slice(last_key)) > 0);
+        // NewMergingIterator deliberately does not suppress duplicates, so
+        // equal keys from different children are valid.  The merged stream
+        // must be non-decreasing, but it does not have to be strictly
+        // increasing.
+        assert(comparator_->Compare(key(), Slice(last_key)) >= 0);
       }
       num_entries++;
       last_key = current_->key().ToString();
@@ -145,6 +149,11 @@ class MergingIterator : public Iterator {
     return current_->value();
   }
 
+  size_t value_size_hint() const override {
+    assert(Valid());
+    return current_->value_size_hint();
+  }
+
   Status status() const override {
     Status status;
     for (int i = 0; i < n_; i++) {
@@ -189,11 +198,8 @@ void MergingIterator::FindSmallest() {
   }
   current_ = smallest;
 #ifndef NDEBUG
-  if (current_ == nullptr){
-    printf("current invalid\n");
-  }else{
+  if (current_ != nullptr) {
     assert(current_->key().size()>0);
-
   }
 #endif
 }

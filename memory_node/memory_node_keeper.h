@@ -6,6 +6,7 @@
 #define TimberSaw_HOME_NODE_KEEPER_H
 
 
+#include <mutex>
 #include <queue>
 //#include <fcntl.h>
 #include "util/rdma.h"
@@ -153,6 +154,7 @@ class Memory_Node_Keeper {
 //  RDMA_Manager* rdma_mg;
  private:
   int pr_size;
+  std::once_flag preregistration_once_;
   std::unordered_map<unsigned int, std::pair<std::mutex, std::condition_variable>> imm_notifier_pool;
   unsigned int imm_temp = 1;
   std::mutex mtx_temp;

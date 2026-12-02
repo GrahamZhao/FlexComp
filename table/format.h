@@ -103,7 +103,8 @@ Status ReadDataBlock_callback(std::map<uint64_t, ibv_mr*>* remote_data_blocks, c
                            const BlockHandle& handle, BlockContents* result);
 Status ReadKVPair(std::map<uint64_t, ibv_mr*>* remote_data_blocks,
                   const ReadOptions& options, const BlockHandle& handle,
-                  Slice* result, uint8_t target_node_id);
+                  Slice* result, uint8_t target_node_id,
+                  ibv_mr* caller_owned_local_mr = nullptr);
 Status ReadDataIndexBlock(ibv_mr* remote_mr, const ReadOptions& options,
                           BlockContents* result, uint8_t target_node_id);
 Status ReadFilterBlock(ibv_mr* remote_mr, const ReadOptions& options,

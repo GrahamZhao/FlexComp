@@ -158,8 +158,10 @@ void ByteAddressableSEQIterator::GetNextKV() {
   Slice Size_buff = Slice(iter_ptr, 8);
   GetFixed32(&Size_buff, &key_size);
   GetFixed32(&Size_buff, &value_size);
-  assert(key_size == 29 || key_size == 28);
-  assert(value_size == 400 || value_size == 21);
+  // Key and value lengths are stored in every entry and depend on the
+  // workload.  In particular, MixGraph uses configurable keys and
+  // Pareto-distributed values, so they cannot be checked against constants
+  // from an older fixed-size benchmark.
   iter_ptr += 8;
   iter_offset += 8;
   //Check whether the

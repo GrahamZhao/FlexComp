@@ -4,7 +4,10 @@
 
 #include "table/full_filter_block.h"
 
+#include <cstdio>
+#include <cstdlib>
 #include <utility>
+#include <unistd.h>
 
 #include "TimberSaw/filter_policy.h"
 #include "util/coding.h"
@@ -110,7 +113,15 @@ Slice FullFilterBlockBuilder::Finish() {
 //  result.Reset(result.data(), total_bits/8);
   char* data = nullptr;
   if (local_mr != nullptr) {
-    assert(total_bytes <= local_mr->length);
+    if (total_bytes > local_mr->length) {
+      fprintf(stderr,
+              "[RDMA FATAL] FullFilterBlockBuilder exceeds its registered "
+              "local MR: size=%zu capacity=%zu entries=%zu\n",
+              total_bytes, static_cast<size_t>(local_mr->length),
+              num_entries);
+      fflush(nullptr);
+      _exit(EXIT_FAILURE);
+    }
     data = static_cast<char*>(const_cast<char*>(result.data()));
   } else {
     heap_buffer_.resize(total_bytes, 0); // zero-initialized
